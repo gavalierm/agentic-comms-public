@@ -18,6 +18,8 @@ export const LEVEL_REMOVED_TEXT = 'úroveň „info“ bola zrušená; použi as
 /** Deadline for PICKUP (the body is read), not for the answer. `ttl` may shorten it, never extend it. A reply has none; it carries a state (REPLY_STATES). */
 export const DEFAULT_TTL = { blocker: '5m', steer: '5m', assist: '30m' };
 export const MAX_TTL = { blocker: '5m', steer: '5m', assist: '30m' };
+/** `pickup` of a message that `receive` showed with `hold`: the pickup is written by the client's confirming read (service receive, client confirmReceive). */
+export const PICKUP_UNCONFIRMED = 'unconfirmed';
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export function isValidName(s) {
@@ -88,19 +90,51 @@ export function newSecret() {
 }
 
 export function readJson(file, fallback = undefined) {
+  let raw;
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    raw = fs.readFileSync(file, 'utf8');
   } catch (e) {
     if (e.code === 'ENOENT' && fallback !== undefined) return fallback;
     throw e;
   }
+  // The error names the file: "Unexpected end of JSON input" alone did not say which file stops the start.
+  try { return JSON.parse(raw); } catch (e) { throw Object.assign(new Error(`${file}: ${e.message}`), { code: 'EJSON', file }); }
 }
 
-/** Atomic write: temp file in the same dir, then rename. */
-export function writeJson(file, data, mode = 0o600) {
+/** Suffix of a record file that could not be parsed (kept next to its place; `listJsonFiles` does not list it). */
+export const CORRUPT_SUFFIX = '.corrupt';
+
+/**
+ * Read one record of a store (a message, a turn, an outbox item, a cache). A file that is not JSON (zero length after
+ * a power cut, a cut write on a file system without atomic rename) is moved aside as `<file>.corrupt` and read as
+ * absent: one such file stopped every scan of its folder, so the service, the client and the wake stood for good
+ * (audit 2026-11-22). Not for instance.json, keys.json, meta.json or a config: without them nothing may guess.
+ * @param {(file: string, error: Error) => void} [onCorrupt]  told once, after the file is moved
+ */
+export function readRecord(file, fallback = null, onCorrupt = null) {
+  try {
+    return readJson(file, fallback);
+  } catch (e) {
+    if (e.code !== 'EJSON') throw e;
+    try { fs.renameSync(file, file + CORRUPT_SUFFIX); } catch { /* another reader moved it */ }
+    if (onCorrupt) onCorrupt(file, e);
+    return fallback;
+  }
+}
+
+/**
+ * Atomic write: temp file in the same dir, then rename. `durable`: the content is on the disk before the rename (fsync),
+ * for a file that is the only copy of a write (an outbox item); not for the service's records (an fsync is ~2.6 ms on
+ * ext4 against 0.06 ms, in the one process that serves every request).
+ */
+export function writeJson(file, data, mode = 0o600, { durable = false } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${randomBytes(2).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode });
+  const text = JSON.stringify(data, null, 2) + '\n';
+  if (durable) {
+    const fd = fs.openSync(tmp, 'w', mode);
+    try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } else fs.writeFileSync(tmp, text, { mode });
   fs.renameSync(tmp, file);
 }
 

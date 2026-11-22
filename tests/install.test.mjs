@@ -1,3 +1,4 @@
+// keep: core
 // `wake install` (comms-public#4): one command per system for the permanent wake run, and the wake status in `count`
 // for the session status line. The plans of all three systems are checked here on any machine.
 import { test } from 'node:test';
@@ -44,7 +45,7 @@ test('linux: systemd user unit with Restart=always, enable and restart; --remove
 
   const r = installPlan({ ...posix, platform: 'linux', remove: true });
   assert.deepEqual([r.files, r.remove], [[], ['/srv/u/.config/systemd/user/agentic-wake-default.service']]);
-  assert.deepEqual(r.before[0].args, ['--user', 'disable', '--now', 'agentic-wake-default.service']);
+  assert.deepEqual(r.before.map((c) => c.args.slice(1).join(' ')), ['show-environment', 'disable --now agentic-wake-default.service'], 'the manager is checked before the unit is removed');
 });
 
 test('macOS: LaunchAgent with KeepAlive and a log file, replaced by bootout + bootstrap; --remove boots it out', () => {

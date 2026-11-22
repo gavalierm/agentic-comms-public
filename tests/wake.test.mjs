@@ -1,3 +1,4 @@
+// keep: core
 // M6: wake module (P-043). Limit 6/h per pair, stop on repeat, fixed template,
 // adapter t3 called with the holder id, mail delivers without wake.
 import { test } from 'node:test';

@@ -42,7 +42,7 @@
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { readJson, writeJson, nowIso, normalizeMachine, parseTimestamp, discussionOpen, turnFresh, TURN_BUSY_MAX_MS, DISCUSSION_HELD_LEVELS } from '../common/util.mjs';
+import { readJson, readRecord, writeJson, nowIso, normalizeMachine, parseTimestamp, discussionOpen, turnFresh, TURN_BUSY_MAX_MS, DISCUSSION_HELD_LEVELS } from '../common/util.mjs';
 import { resolveConfig, Client } from '../client/index.mjs';
 import { Store } from '../server/store.mjs';
 import { selfRestartEnabled } from '../common/selfrestart.mjs';
@@ -88,6 +88,8 @@ export const DEFAULTS = {
   // pending after remindAfterMs ring their recipient again, at most remindMax times each (then one operator notice);
   // older than remindMaxAgeMs: one summary notice, no ring days later.
   remindEveryMs: 5 * 60_000, remindAfterMs: 30 * 60_000, remindMax: 3, remindMaxAgeMs: 48 * 60 * 60_000,
+  // A continuation or timer ring that failed is tried again after this long (not in every 5 s round while T3 is down).
+  continueRetryMs: 60_000,
 };
 
 /** The run of a turn record: `run_at` (kept across prompts steered into a running turn), else `opened_at` (older mail). */
@@ -102,6 +104,8 @@ export const JOB_DEFAULT_TIMEOUT_MS = 300_000;
 const JOB_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 /** Characters of a job's output kept for the log line of a failed run. */
 const JOB_OUTPUT_MAX = 2000;
+/** A job that must end (time limit, wake stop) gets SIGTERM and this long to finish its step, then SIGKILL. Under the 5 s that `serve --wake` gives its wake. */
+export const JOB_TERM_MS = 3000;
 /** Longest single timer (setTimeout overflows above it); longer waits are slept in parts. */
 const MAX_TIMER_MS = 2_147_483_647;
 export const WAKE_SENDER = 'wake';
@@ -209,7 +213,9 @@ export function directionKey(ev) {
 export class WakeState {
   constructor(file) {
     this.file = file;
-    const d = file ? readJson(file, {}) : {};
+    // An unreadable state file is moved aside and the wake starts from the end of the stream (the service keeps the
+    // waits and the reminder rings what stayed pending): it ended `wake run` at every start.
+    const d = file ? readRecord(file, {}) : {};
     this.cursor = Number.isInteger(d.cursor) ? d.cursor : null;
     this.rings = d.rings || {};
     this.last = d.last || {};
@@ -694,46 +700,54 @@ export class Waker {
       if (!open) { out.push(res('skipped', 'turns-unknown')); continue; }
       if (rungNow.has(holder)) { out.push(res('skipped', 'this-round')); continue; }
       if (this.dueFailed[item.id]) { out.push(res('skipped', 'retry')); continue; }
-      if (await busy(holder)) { out.push(res('skipped', 'running')); continue; }
       const text = dueText(item);
-      let result;
-      try { result = await this.adapter.ring(holder, text); } catch (e) { result = { ok: false, stderr: e.message }; }
-      const err = result && result.ok ? null : ((result && (result.stderr || result.stdout)) || 'neznáma chyba');
-      if (err && !PERMANENT_RING_FAILURE.test(err)) {
-        this.stats.failed += 1;
-        this.dueFailed[item.id] = this.now();
-        out.push(res('failed', 'ring', { text, error: err }));
-        continue;
+      // This very wait was rung and only its confirmation is owed (it failed): confirmed again, never rung again.
+      // The ring was repeated in every cycle while the service could not write the confirmation (audit 2026-11-22, M9).
+      const owed = (this.dueOwed ||= {})[item.id] === item.wait_due_at;
+      let err = null;
+      if (!owed) {
+        if (await busy(holder)) { out.push(res('skipped', 'running')); continue; }
+        let result;
+        try { result = await this.adapter.ring(holder, text); } catch (e) { result = { ok: false, stderr: e.message }; }
+        err = result && result.ok ? null : ((result && (result.stderr || result.stdout)) || 'neznáma chyba');
+        if (err && !PERMANENT_RING_FAILURE.test(err)) {
+          this.stats.failed += 1;
+          this.dueFailed[item.id] = this.now();
+          out.push(res('failed', 'ring', { text, error: err }));
+          continue;
+        }
+        rungNow.add(holder);
+        if (!err) { this.stats.rang += 1; this.stats.due_rang += 1; }
       }
-      rungNow.add(holder);
-      if (!err) { this.stats.rang += 1; this.stats.due_rang += 1; this.state.idle[holder] = { at: this.now(), text }; this.state.save(); }
       let confirmed = null;
       try {
+        // The confirmation follows the ring at once, before this module's own state: a state file that could not be
+        // written threw here, the wait stayed due, and the thread was rung in every cycle.
         // The service's clock decides (no rang_at): the clock of this machine may be behind the service's.
         confirmed = await this.client.waitRang(item.id);
+        delete this.dueOwed[item.id];
         if (confirmed && confirmed.wait_due_at === item.wait_due_at && (confirmed.wait_n ?? 0) === (item.wait_n ?? 0)) this.log(`wait-rang ${item.id}: služba čakanie nezmenila (wait_n ${confirmed.wait_n})`);
       } catch (e) {
-        this.log(`wait-rang ${item.id}: ${e.message}`);
+        this.dueOwed[item.id] = item.wait_due_at;
+        this.log(`wait-rang ${item.id}: ${e.message}; potvrdenie sa zopakuje bez zvonenia`);
       }
+      if (owed) { out.push({ id: item.id, action: confirmed ? 'confirmed' : 'skipped', reason: confirmed ? null : 'confirm', text, holder, confirmed }); continue; }
+      // The idle mark only spares a duplicate bell: a state file that cannot be written must not undo the ring.
+      if (!err) { this.state.idle[holder] = { at: this.now(), text }; try { this.state.save(); } catch (e) { this.log(`stav budenia sa nezapísal: ${e.message}`); } }
       this.log(`${err ? `due ring failed for good ${item.id} → ${holder}: ${err}; čakanie potvrdené` : `rang due ${item.id} → ${holder}: "${text}"`}${confirmed ? ` (wait_n ${confirmed.wait_n}, ďalšia kontrola ${confirmed.wait_due_at || 'žiadna'})` : ''}`);
       out.push({ id: item.id, action: err ? 'failed' : 'rang', reason: err ? 'permanent' : null, text, holder, confirmed });
     }
     return out;
   }
 
-  async notifyLimit(ev, limit) {
-    try {
-      return await this.client.createNotice({
-        kind: 'wake-limit',
-        title: `Limit budenia (${limit.reason === 'repeat' ? 'opakovaná správa' : `${limit.limit} za hodinu`}): ${topicLabel(ev)}`,
-        message_id: ev.message_id,
-        detail: `${limit.detail}; vlákno ${ev.holder} nebolo zobudené, ${limit.free_at ? `správa zazvoní, keď sa okno uvoľní (${limit.free_at})` : 'správa čaká na ďalší ťah'}.`,
-        dedupe_key: `${limit.reason}:${limit.reason === 'repeat' ? directionKey(ev) : pairKey(ev)}`,
-      });
-    } catch (e) {
-      this.log(`notice failed: ${e.message}`);
-      return null;
-    }
+  notifyLimit(ev, limit) {
+    return this.notice({
+      kind: 'wake-limit',
+      title: `Limit budenia (${limit.reason === 'repeat' ? 'opakovaná správa' : `${limit.limit} za hodinu`}): ${topicLabel(ev)}`,
+      message_id: ev.message_id,
+      detail: `${limit.detail}; vlákno ${ev.holder} nebolo zobudené, ${limit.free_at ? `správa zazvoní, keď sa okno uvoľní (${limit.free_at})` : 'správa čaká na ďalší ťah'}.`,
+      dedupe_key: `${limit.reason}:${limit.reason === 'repeat' ? directionKey(ev) : pairKey(ev)}`,
+    });
   }
 
   // --- keepalive ----------------------------------------------------------------------
@@ -772,16 +786,14 @@ export class Waker {
     if (st.running) return res('skipped', 'running');
 
     if (turn.holder_mode === 'operator') {
-      await this.turnInterrupted(turn, 'režim operator: vlákno sa nebudí, pokračovanie rozhodne operátor');
-      return res('notified', 'operator-mode');
+      return await this.turnInterrupted(turn, 'režim operator: vlákno sa nebudí, pokračovanie rozhodne operátor') ? res('notified', 'operator-mode') : res('failed', 'notice');
     }
     const now = this.now();
     this.state.prune(now);
     const recent = this.state.keepalive[turn.thread] || [];
     const max = this.opts.keepaliveMaxPerHour;
     if (recent.length >= max) {
-      await this.turnInterrupted(turn, `${recent.length} pokusy o obnovenie za poslednú hodinu, limit ${max}`);
-      return res('notified', 'limit');
+      return await this.turnInterrupted(turn, `${recent.length} pokusy o obnovenie za poslednú hodinu, limit ${max}`) ? res('notified', 'limit') : res('failed', 'notice');
     }
     if (recent.length && now - recent[recent.length - 1] < this.opts.keepaliveDelayMs) return res('skipped', 'backoff');
     recent.push(now);
@@ -798,26 +810,28 @@ export class Waker {
     }
     this.log(`keepalive ring failed ${turn.thread}: ${(result && (result.stderr || result.stdout)) || 'neznáma chyba'}`);
     if (recent.length >= max) {
-      await this.turnInterrupted(turn, `${recent.length}. pokus o obnovenie zlyhal: ${(result && (result.stderr || result.stdout)) || 'neznáma chyba'}`);
-      return res('notified', 'failed', { ok: false, attempt: recent.length });
+      const told = await this.turnInterrupted(turn, `${recent.length}. pokus o obnovenie zlyhal: ${(result && (result.stderr || result.stdout)) || 'neznáma chyba'}`);
+      return res(told ? 'notified' : 'failed', told ? 'failed' : 'notice', { ok: false, attempt: recent.length });
     }
     return res('rang', 'failed', { ok: false, attempt: recent.length });
   }
 
-  /** Operator notice `turn-interrupted` (one open per thread) and close the turn. */
+  /**
+   * Operator notice `turn-interrupted` (one open per thread), then the turn is closed. The turn stays open when the
+   * notice was not made, so the next round tries again: closed without its notice, the interrupted turn had no ring,
+   * no notice and no later round (audit 2026-11-22, M16). Returns whether the operator was told.
+   */
   async turnInterrupted(turn, detail) {
-    this.stats.keepalive_notified += 1;
     const where = turn.project && turn.topic ? `${turn.project}/${turn.topic}` : `vlákno ${turn.thread}`;
-    try {
-      await this.kaClient.createNotice({
-        kind: 'turn-interrupted', title: `Prerušený ťah po reštarte T3: ${where}`,
-        thread: turn.thread, project: turn.project || null, topic: turn.topic || null,
-        detail: `${detail}; ťah otvorený ${turn.opened_at}, vlákno ${turn.thread}.`,
-      });
-    } catch (e) {
-      this.log(`notice failed: ${e.message}`);
-    }
+    const made = await this.notice({
+      kind: 'turn-interrupted', title: `Prerušený ťah po reštarte T3: ${where}`,
+      thread: turn.thread, project: turn.project || null, topic: turn.topic || null,
+      detail: `${detail}; ťah otvorený ${turn.opened_at}, vlákno ${turn.thread}.`,
+    }, this.kaClient);
+    if (!made) return false;
+    this.stats.keepalive_notified += 1;
     await this.closeTurn(turn);
+    return true;
   }
 
   /** Close exactly this turn: `opened_at` scopes the close, so a newer turn of the thread stays open. */
@@ -846,13 +860,16 @@ export class Waker {
 
   async continueTurn(turn) {
     const res = (action, reason) => {
-      if (action !== 'skipped' || !['other-machine', 'done', 'delay', 'stalled'].includes(reason)) this.log(`continue ${action} ${turn.thread}${reason ? ` (${reason})` : ''}`);
+      if (action !== 'skipped' || !['other-machine', 'done', 'delay', 'stalled', 'retry'].includes(reason)) this.log(`continue ${action} ${turn.thread}${reason ? ` (${reason})` : ''}`);
       return { thread: turn.thread, action, reason };
     };
     if (!turn.machine || normalizeMachine(turn.machine) !== normalizeMachine(this.opts.machine)) return res('skipped', 'other-machine');
     const prev = this.state.continued[turn.thread];
     if (prev && prev.closed_at === turn.closed_at) return res('skipped', prev.stalled ? 'stalled' : 'done');
     const now = this.now();
+    // A ring of this very turn failed: tried again after continueRetryMs, not in every round (T3 is down).
+    const failed = (this.continueFailed ||= {})[turn.thread];
+    if (failed && failed.closed_at === turn.closed_at && now - failed.at < this.opts.continueRetryMs) return res('skipped', 'retry');
     // P-061 timer: a turn closed with resume_at is rung at that time (a deferral), else after continueDelayMs.
     const due = turn.resume_at ? Date.parse(turn.resume_at) : Date.parse(turn.closed_at) + this.opts.continueDelayMs;
     if (now < due) return res('skipped', 'delay');
@@ -863,25 +880,34 @@ export class Waker {
     }
     // A timer is a deliberate deferral: it rings even with the same step (the work goes on, P-061).
     if (!turn.resume_at && prev && prev.next === turn.next) {
+      const where = turn.project && turn.topic ? `${turn.project}/${turn.topic}` : `vlákno ${turn.thread}`;
+      // The notice first, then the record that it was made: recorded first, a failed notice was never tried again.
+      const made = await this.notice({
+        kind: 'turn-stalled', title: `Vlákno stojí s ďalším krokom: ${where}`,
+        thread: turn.thread, project: turn.project || null, topic: turn.topic || null,
+        detail: `Po zobudení na pokračovanie skončilo vlákno ${turn.thread} znova s rovnakým ďalším krokom: „${turn.next}“.`,
+      }, this.kaClient);
+      if (!made) return res('failed', 'notice');
       this.state.continued[turn.thread] = { ...prev, closed_at: turn.closed_at, stalled: true };
       this.state.save();
-      const where = turn.project && turn.topic ? `${turn.project}/${turn.topic}` : `vlákno ${turn.thread}`;
-      try {
-        await this.kaClient.createNotice({
-          kind: 'turn-stalled', title: `Vlákno stojí s ďalším krokom: ${where}`,
-          thread: turn.thread, project: turn.project || null, topic: turn.topic || null,
-          detail: `Po zobudení na pokračovanie skončilo vlákno ${turn.thread} znova s rovnakým ďalším krokom: „${turn.next}“.`,
-        });
-      } catch (e) { this.log(`notice failed: ${e.message}`); }
       this.stats.continue_stalled += 1;
       return res('notified', 'stalled');
     }
-    this.state.continued[turn.thread] = { next: turn.next, closed_at: turn.closed_at, at: now, stalled: false };
-    this.state.save();
+    // The ring first, then its record. Recorded before the ring, a ring that failed once (T3 restart, the adapter's
+    // time limit) or a wake stopped during it read as done: the continuation and the thread's timer never rang, and
+    // the next same step was reported as a stall after a ring that never came (audit 2026-11-22, M17). A stop
+    // between the ring and its record rings once more at the next start: a lost ring is worse than a double one.
     let result;
     try { result = await this.adapter.ring(String(turn.thread), CONTINUE_TEMPLATE); } catch (e) { result = { ok: false, stderr: e.message }; }
-    if (result && result.ok) { this.stats.continue_rang += 1; return res('rang', null); }
-    this.log(`continue ring failed ${turn.thread}: ${(result && (result.stderr || result.stdout)) || 'neznáma chyba'}`);
+    if (result && result.ok) {
+      delete this.continueFailed[turn.thread];
+      this.state.continued[turn.thread] = { next: turn.next, closed_at: turn.closed_at, at: now, stalled: false };
+      this.state.save();
+      this.stats.continue_rang += 1;
+      return res('rang', null);
+    }
+    this.continueFailed[turn.thread] = { closed_at: turn.closed_at, at: now };
+    this.log(`continue ring failed ${turn.thread}: ${(result && (result.stderr || result.stdout)) || 'neznáma chyba'}; nový pokus o ${this.opts.continueRetryMs / 1000} s`);
     return res('failed', 'ring');
   }
 
@@ -1047,23 +1073,24 @@ export class Waker {
       if (age > this.opts.remindMaxAgeMs) { if (!this.state.reminded[ev.message_id]?.noticed) old.push(ev); continue; }
       const r = this.state.reminded[ev.message_id] || { count: 0, at: 0 };
       if (r.count >= this.opts.remindMax) {
+        // `noticed` only when the notice exists (also below): set before a notice that failed, nobody was told and no
+        // later round tried again, while the message stayed pending (audit 2026-11-22, M16).
         if (!r.noticed) {
-          r.noticed = true;
-          this.state.reminded[ev.message_id] = r;
-          await this.notice({ kind: 'unpicked', title: `Správa nevyzdvihnutá po ${r.count} pripomienkach: ${topicLabel(ev)}`, message_id: ev.message_id,
+          r.noticed = !!await this.notice({ kind: 'unpicked', title: `Správa nevyzdvihnutá po ${r.count} pripomienkach: ${topicLabel(ev)}`, message_id: ev.message_id,
             detail: `${ev.type} ${ev.message_id} od ${ev.sender || '?'} čaká od ${ev.created_at}; vlákno ${ev.holder || '(bez držiteľa)'} ju po ${r.count} zvončekoch nevyzdvihlo. Over vlákno (beží? vie čítať poštu?) alebo tému prevezmi.`,
             dedupe_key: `unpicked:${ev.message_id}` });
+          this.state.reminded[ev.message_id] = r;
         }
         continue;
       }
       if (now - r.at < this.opts.remindAfterMs) continue;
       if (!ev.holder) {
         if (!r.noticed) {
-          r.noticed = true; r.at = now;
-          this.state.reminded[ev.message_id] = r;
-          await this.notice({ kind: 'unpicked', title: `Správa bez príjemcu: ${topicLabel(ev)}`, message_id: ev.message_id,
+          r.noticed = !!await this.notice({ kind: 'unpicked', title: `Správa bez príjemcu: ${topicLabel(ev)}`, message_id: ev.message_id,
             detail: `${ev.type} ${ev.message_id} od ${ev.sender || '?'} čaká od ${ev.created_at} v schránke ${topicLabel(ev)}, ktorú nedrží žiadne vlákno: nikto ju nezvolá. Tému prevezmi alebo správu presmeruj.`,
             dedupe_key: `unpicked:${ev.message_id}` });
+          if (r.noticed) r.at = now;
+          this.state.reminded[ev.message_id] = r;
         }
         continue;
       }
@@ -1072,17 +1099,18 @@ export class Waker {
       if (res.action === 'rang') { rang += 1; this.log(`remind ${ev.message_id}: ${r.count + 1}. pripomienka → ${ev.holder}`); }
     }
     if (old.length) {
-      await this.notice({ kind: 'unpicked', title: `${old.length} správ(y) nevyzdvihnutých dlhšie ako ${Math.round(this.opts.remindMaxAgeMs / HOUR)} h`, message_id: old[0].message_id,
+      const made = await this.notice({ kind: 'unpicked', title: `${old.length} správ(y) nevyzdvihnutých dlhšie ako ${Math.round(this.opts.remindMaxAgeMs / HOUR)} h`, message_id: old[0].message_id,
         detail: `Najstaršia ${old[0].message_id} (${topicLabel(old[0])}, od ${old[0].created_at}). Bez zvončeka (staré); over príjemcov: ${[...new Set(old.map(topicLabel))].slice(0, 10).join(', ')}.`,
         dedupe_key: 'unpicked:old' });
-      for (const ev of old) this.state.reminded[ev.message_id] = { count: 0, ...this.state.reminded[ev.message_id], at: now, noticed: true };
+      if (made) for (const ev of old) this.state.reminded[ev.message_id] = { count: 0, ...this.state.reminded[ev.message_id], at: now, noticed: true };
     }
     this.state.save();
     return rang;
   }
 
-  async notice(body) {
-    try { return await this.client.createNotice(body); } catch (e) { this.log(`notice failed: ${e.message}`); return null; }
+  /** An operator notice; null when it was not made (the caller then keeps its step undone and tries again). */
+  async notice(body, client = this.client) {
+    try { return await client.createNotice(body); } catch (e) { this.log(`notice failed: ${e.message}`); return null; }
   }
 
   /** Run until the signal aborts; reconnects with back-off while the mail is unavailable. */
@@ -1167,8 +1195,15 @@ export function runJob(command, { timeout = JOB_DEFAULT_TIMEOUT_MS, env = proces
       signal?.removeEventListener('abort', onAbort);
       resolve({ ok: !error && !timedOut && !aborted && code === 0, code, signal: sig, timedOut, aborted, error, output: out.trim(), ms: Date.now() - t0 });
     };
+    // SIGTERM first, SIGKILL after JOB_TERM_MS: a job killed at once could not finish its own step (its lock, its
+    // half-written file), so the wake's stop and the time limit made half states themselves (audit 2026-11-22, M5).
     // After the kill: `close` waits for the pipes; a grandchild that escaped the group would hold them, so finish anyway.
-    const kill = () => { killTree(child); const t = setTimeout(() => finish({ signal: 'SIGKILL' }), 2000); t.unref?.(); };
+    const kill = () => {
+      killTree(child, 'SIGTERM');
+      const hard = setTimeout(() => { if (!settled) killTree(child, 'SIGKILL'); }, JOB_TERM_MS);
+      const t = setTimeout(() => finish({ signal: 'SIGKILL' }), JOB_TERM_MS + 2000);
+      hard.unref?.(); t.unref?.();
+    };
     const onAbort = () => { aborted = true; kill(); };
     try {
       child = spawn(command, { shell: true, stdio: ['ignore', 'pipe', 'pipe'], env, windowsHide: true, detached: process.platform !== 'win32' });
@@ -1185,14 +1220,17 @@ export function runJob(command, { timeout = JOB_DEFAULT_TIMEOUT_MS, env = proces
   });
 }
 
-/** Kill a job with its children: the process group on POSIX (spawned detached), the tree on Windows. */
-function killTree(child) {
+/**
+ * Signal a job with its children: the process group on POSIX (spawned detached), the tree on Windows (taskkill has no
+ * SIGTERM for a console process: the tree is ended at the first call, the second finds nothing).
+ */
+function killTree(child, sig) {
   if (!child || child.pid == null) return;
   try {
     if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
-    else process.kill(-child.pid, 'SIGKILL');
+    else process.kill(-child.pid, sig);
   } catch {
-    try { child.kill('SIGKILL'); } catch { /* gone */ }
+    try { child.kill(sig); } catch { /* gone */ }
   }
 }
 

@@ -13,11 +13,13 @@ const MAX_BODY = 256 * 1024;
 export function createHandler(service, store) {
   return async function handle(req, res) {
     const url = new URL(req.url, 'http://comms.local');
+    let body = null;
+    let sender = null;
     try {
       if (url.pathname === '/health' && req.method === 'GET') return sendJson(res, 200, service.health());
 
       // Body is read before authentication so that HTML forms may carry the key.
-      const body = req.method === 'POST' ? await readBody(req) : null;
+      body = req.method === 'POST' ? await readBody(req) : null;
       // The operator's page (GET / and its form posts) is not an API client; everything else is refused before anything is
       // written (also the client record) when it speaks another model.
       const isPage = (url.pathname === '/' && req.method === 'GET') || (body && body.__form === true);
@@ -25,7 +27,7 @@ export function createHandler(service, store) {
         throw new HttpError(426, MODEL_MISMATCH_TEXT, { model: MAIL_MODEL, got: req.headers['x-comms-model'] || null });
       }
       const key = findKey(req, url) || (body && body.__form === true && body.key) || null;
-      const sender = store.senderForKey(key);
+      sender = store.senderForKey(key);
       if (!sender) {
         if (url.pathname === '/' && req.method === 'GET') {
           return sendHtml(res, 401, renderError(401, 'Chýba alebo je neplatný kľúč. Otvorte stránku s parametrom ?key=<kľúč>.'));
@@ -109,7 +111,11 @@ export function createHandler(service, store) {
           throw new HttpError(404, `neznáma operácia ${route}`);
       }
     } catch (e) {
-      if (e instanceof HttpError) return sendJson(res, e.status, { error: e.message, ...e.extra });
+      if (e instanceof HttpError) {
+        // A refused write from an outbox: its sender is told by a recent row (never for another model, I10: 426 writes nothing).
+        if (sender && body && body.queued_at && e.status !== 426) { try { service.queuedRefused(url.pathname, body, e.status, e.message); } catch (err) { service.log(`queuedRefused: ${err.message}`); } }
+        return sendJson(res, e.status, { error: e.message, ...e.extra });
+      }
       service.log(`error: ${e.stack || e}`);
       return sendJson(res, 500, { error: 'vnútorná chyba služby' });
     }
@@ -119,7 +125,7 @@ export function createHandler(service, store) {
 function queryOf(url) {
   const p = url.searchParams;
   const ids = p.get('ids') ? p.get('ids').split(',').filter(Boolean) : null;
-  return { project: p.get('project') || null, topic: p.get('topic') || null, thread: p.get('thread') || null, persona: p.get('persona') || null, brain: p.has('brain') ? p.get('brain') : null, machine: p.has('machine') ? p.get('machine') : null, ids };
+  return { project: p.get('project') || null, topic: p.get('topic') || null, thread: p.get('thread') || null, persona: p.get('persona') || null, brain: p.has('brain') ? p.get('brain') : null, machine: p.has('machine') ? p.get('machine') : null, ids, hold: p.get('hold') === '1' };
 }
 
 /** Request context (model 3): the caller's brain, its readable name and machine from the headers; absent → null. */

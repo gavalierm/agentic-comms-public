@@ -55,14 +55,23 @@ export function readRevision(root) {
 const mtime = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return null; } };
 
 /**
- * Watch the installation. Calls onChange(reason) once and stops. Returns
+ * What this process runs from: the revision and the mtimes of the watched files. A process with a slow start takes it
+ * at its entry: a deploy inside the start of `serve` (migration, repair) became the baseline of the watch, and the old
+ * code never restarted.
+ */
+export function installBaseline({ root = installRoot(), files = [] } = {}) {
+  return { root, files, revision: readRevision(root), times: files.map(mtime) };
+}
+
+/**
+ * Watch the installation against `baseline` (default: its state now). Calls onChange(reason) once and stops. Returns
  * { stop(), revision } or null when there is nothing to watch.
  */
-export function watchInstall({ root = installRoot(), files = [], intervalMs, log = () => {}, onChange, env = process.env } = {}) {
+export function watchInstall({ root, files, baseline = installBaseline({ root, files }), intervalMs, log = () => {}, onChange, env = process.env } = {}) {
   const every = Number(intervalMs || env.COMMS_SELF_RESTART_INTERVAL_MS || SELF_RESTART_INTERVAL_MS);
-  const revision = readRevision(root);
+  ({ root, files } = baseline);
+  const { revision, times } = baseline;
   if (revision == null && !files.length) return null;
-  const times = files.map(mtime);
   const timer = setInterval(() => {
     let reason = null;
     if (revision != null) {

@@ -4,7 +4,7 @@
 // project + topic). A stop in the middle of a step leaves the earlier schema in meta.json and the step runs again.
 import fs from 'node:fs';
 import path from 'node:path';
-import { nowIso, normalizeMachine, listJsonFiles, readJson } from '../common/util.mjs';
+import { nowIso, normalizeMachine, listJsonFiles, readJson, readRecord, writeJson } from '../common/util.mjs';
 import { DATA_SCHEMA, migrateRecord, verifyInvariants, statusCounts, isFinal } from './lifecycle.mjs';
 import { topicKey, sameTopicKey } from './store.mjs';
 
@@ -37,6 +37,34 @@ function copyData(src, dest) {
   });
 }
 
+/** Record of a step that started and did not finish: { from, backup, at }, in the data folder. */
+const PENDING_FILE = 'migration-pending.json';
+
+/**
+ * The backup of one step is made once. A step that does not finish (failed checks, a stop in the middle) leaves its
+ * pending record, and the next start uses the same backup: it holds the data before the first attempt. Without the
+ * record a migration that failed made one more full backup at every start (every 5 s under Restart=always).
+ * The backup is copied before the record is written, so a backup never holds one.
+ */
+function backupOnce(store, { at, from, name, log }) {
+  const file = path.join(store.dir, PENDING_FILE);
+  const prev = readRecord(file, null);
+  if (prev && prev.from === from && prev.backup && fs.existsSync(prev.backup)) {
+    log(`migration ${name}: backup ${prev.backup} of the earlier attempt is used again`);
+    return prev.backup;
+  }
+  const backup = backupPath(store.dir, at, from);
+  copyData(store.dir, backup);
+  writeJson(file, { from, backup, at });
+  log(`migration ${name}: backup ${backup}`);
+  return backup;
+}
+
+/** After the meta.json of the step (its last write): the step is done, its backup is not used again. */
+function backupDone(store) {
+  fs.rmSync(path.join(store.dir, PENDING_FILE), { force: true });
+}
+
 /**
  * Bring the folder to DATA_SCHEMA: 4b when it has no meta.json, then schema 2 → 3. Returns { migrated: false } when there
  * is nothing to do, else { migrated: true, backup, steps, ... } (`backup` of the last step). Throws MigrationError (with
@@ -58,9 +86,7 @@ export function migrateData(store, { log = () => {}, at = nowIso(), stopAfter = 
  * MigrationError when a record has no 4b row or the invariants fail after the write.
  */
 export function migrate4b(store, { log = () => {}, at = nowIso() } = {}) {
-  const backup = backupPath(store.dir, at);
-  copyData(store.dir, backup);
-  log(`migration 4b: backup ${backup}`);
+  const backup = backupOnce(store, { at, from: '0.4', name: '4b', log });
 
   const messages = store.messages();
   const replies = new Map();
@@ -103,6 +129,7 @@ export function migrate4b(store, { log = () => {}, at = nowIso() } = {}) {
     throw new MigrationError(`migration 4b: verification failed for ${errors.length} record(s): ${[...new Set(errors.map((e) => e.id))].join(', ')}; data in backup ${backup}`, errors, backup);
   }
   store.saveMeta({ schema: SCHEMA_2, migrated_at: at, backup });
+  backupDone(store);
   return { backup, counts, notices_closed: closed };
 }
 
@@ -119,9 +146,7 @@ const NEW_TOPIC_FILE = /^[0-9a-f]{16}\.json$/;
  */
 export function migrate2to3(store, { log = () => {}, at = nowIso(), stopAfter = null } = {}) {
   const stop = (n) => { if (stopAfter === n) throw new MigrationError(`migration 2→3: stopped after step ${n} (test)`); };
-  const backup = backupPath(store.dir, at, '2');
-  copyData(store.dir, backup);
-  log(`migration 2→3: backup ${backup}`);
+  const backup = backupOnce(store, { at, from: '2', name: '2→3', log });
   stop(1);
 
   // (2) topics: old files are read, the key files written; old files stay until the verification passed.
@@ -174,6 +199,7 @@ export function migrate2to3(store, { log = () => {}, at = nowIso(), stopAfter = 
   for (const key of oldRecent) store.removeThreadRecord(key);
   stop(6);
   store.saveMeta({ schema: DATA_SCHEMA, migrated_at: at, backup });
+  backupDone(store);
   log(`migration 2→3: ${topics} topic(s), ${messages} message(s), ${oldRecent.length} recent record(s)`);
   return { backup, topics, messages, recent: oldRecent.length };
 }

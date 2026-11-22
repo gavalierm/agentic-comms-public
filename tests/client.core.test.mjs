@@ -1,4 +1,5 @@
-// keep: core (5a, client of mail model 3): the outbox replayed twice is one answer; a service of another model gets
+// keep: core
+// (5a, client of mail model 3): the outbox replayed twice is one answer; a service of another model gets
 // nothing written or queued and a flush keeps the outbox; 3c order of a flush (a model 2 item without brain → rejected/);
 // the obligations backup (3b); one flush of an outbox at a time (flush lock: two flushes at once, a stale lock, a lock
 // still held when the wait ends).

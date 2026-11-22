@@ -1,3 +1,4 @@
+// keep: core
 // Persona addressing (P-045), private topics (P-041) and machine-aware wake (P-043).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

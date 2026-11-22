@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, createHash } from 'node:crypto';
-import { readJson, writeJson, listJsonFiles, newSecret, nowIso, isValidThread, HttpError } from '../common/util.mjs';
+import { readJson, readRecord, writeJson, listJsonFiles, newSecret, nowIso, isValidThread, HttpError } from '../common/util.mjs';
 import { DATA_SCHEMA } from './lifecycle.mjs';
 
 export class Store {
@@ -25,6 +25,13 @@ export class Store {
       clients: path.join(dir, 'clients'),
       threads: path.join(dir, 'threads'),
     };
+    /** Set by the service: one line for a record file that was moved aside as unreadable. */
+    this.log = () => {};
+  }
+
+  /** One record file; an unreadable one is moved aside and read as absent (readRecord), with a log line. */
+  record(file) {
+    return readRecord(file, null, (f, e) => this.log(`unreadable record moved aside: ${f}.corrupt (${e.message})`));
   }
 
   /** Schema of the data folder (`{schema, migrated_at?, backup?}`), or null for 0.4.x data. */
@@ -97,7 +104,7 @@ export class Store {
 
   // --- server state ----------------------------------------------------------
   serverInfo() {
-    return readJson(this.files.server, null);
+    return this.record(this.files.server);
   }
 
   saveServerInfo(info) {
@@ -120,14 +127,14 @@ export class Store {
   /** The stored topic of a full key `{brain, machine, project, topic}` (brain null = a record from before model 3), or null. */
   topic(key) {
     if (!key || !key.project || !key.topic || !key.machine) return null;
-    const rec = readJson(this.topicFile(key), null);
+    const rec = this.record(this.topicFile(key));
     return rec && sameTopicKey(rec, key) ? rec : null;
   }
 
   /** Refuses (409) to overwrite the file of another key (all four fields are compared). */
   saveTopic(rec) {
     const file = this.topicFile(rec);
-    const other = readJson(file, null);
+    const other = this.record(file);
     if (other && !sameTopicKey(other, rec)) {
       throw new HttpError(409, `téma ${topicKeyText(rec)} koliduje so súborom témy ${topicKeyText(other)}; registrácia zamietnutá`);
     }
@@ -135,13 +142,13 @@ export class Store {
   }
 
   topics() {
-    return listJsonFiles(this.dirs.topics).map((f) => readJson(path.join(this.dirs.topics, f), null)).filter(Boolean);
+    return listJsonFiles(this.dirs.topics).map((f) => this.record(path.join(this.dirs.topics, f))).filter(Boolean);
   }
 
   // --- messages ----------------------------------------------------------------
   message(id) {
     if (!/^[A-Za-z0-9-]+$/.test(id)) return null;
-    return readJson(path.join(this.dirs.messages, `${id}.json`), null);
+    return this.record(path.join(this.dirs.messages, `${id}.json`));
   }
 
   saveMessage(msg) {
@@ -151,7 +158,7 @@ export class Store {
   messages(filter = () => true) {
     const out = [];
     for (const f of listJsonFiles(this.dirs.messages)) {
-      const m = readJson(path.join(this.dirs.messages, f), null);
+      const m = this.record(path.join(this.dirs.messages, f));
       if (m && filter(m)) out.push(m);
     }
     return out;
@@ -160,7 +167,7 @@ export class Store {
   // --- notices -----------------------------------------------------------------
   notice(id) {
     if (!/^[A-Za-z0-9-]+$/.test(id)) return null;
-    return readJson(path.join(this.dirs.notices, `${id}.json`), null);
+    return this.record(path.join(this.dirs.notices, `${id}.json`));
   }
 
   saveNotice(n) {
@@ -170,7 +177,7 @@ export class Store {
   notices(filter = () => true) {
     const out = [];
     for (const f of listJsonFiles(this.dirs.notices)) {
-      const n = readJson(path.join(this.dirs.notices, f), null);
+      const n = this.record(path.join(this.dirs.notices, f));
       if (n && filter(n)) out.push(n);
     }
     return out;
@@ -184,7 +191,7 @@ export class Store {
 
   turn(thread) {
     if (!isValidThread(thread)) return null;
-    return readJson(this.turnFile(thread), null);
+    return this.record(this.turnFile(thread));
   }
 
   saveTurn(rec) {
@@ -192,7 +199,7 @@ export class Store {
   }
 
   turns(filter = () => true) {
-    return listJsonFiles(this.dirs.turns).map((f) => readJson(path.join(this.dirs.turns, f), null)).filter((t) => t && filter(t));
+    return listJsonFiles(this.dirs.turns).map((f) => this.record(path.join(this.dirs.turns, f))).filter((t) => t && filter(t));
   }
 
   // --- client versions (per sender and machine) ------------------------------------
@@ -201,7 +208,7 @@ export class Store {
   }
 
   client(sender, machine) {
-    return readJson(this.clientFile(sender, machine), null);
+    return this.record(this.clientFile(sender, machine));
   }
 
   saveClient(rec) {
@@ -209,7 +216,7 @@ export class Store {
   }
 
   clients() {
-    return listJsonFiles(this.dirs.clients).map((f) => readJson(path.join(this.dirs.clients, f), null)).filter(Boolean);
+    return listJsonFiles(this.dirs.clients).map((f) => this.record(path.join(this.dirs.clients, f))).filter(Boolean);
   }
 
   // --- per-thread records (recent rows and their cursor, section 2) ------------------------
@@ -219,7 +226,7 @@ export class Store {
   }
 
   threadRecord(key) {
-    return readJson(this.threadFile(key), null) || { key, cursor: 0, recent: [] };
+    return this.record(this.threadFile(key)) || { key, cursor: 0, recent: [] };
   }
 
   saveThreadRecord(rec) {
@@ -245,7 +252,8 @@ export class Store {
     const out = [];
     for (const f of listJsonFiles(this.dirs.events)) {
       if ((Number.parseInt(f, 10) || 0) <= seq) continue;
-      out.push(readJson(path.join(this.dirs.events, f)));
+      const ev = this.record(path.join(this.dirs.events, f));
+      if (ev) out.push(ev);
       if (out.length >= limit) break;
     }
     return out;

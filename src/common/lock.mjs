@@ -33,24 +33,92 @@ export function createExclusive(file, rec) {
   }
 }
 
-/** A token lock is held: its record lives by the holder's own stale time; an unreadable file (between create and write) while it is young. */
-function tokenLockLive(file, lock, staleMs) {
-  if (lock) return lockLive(lock, lock.stale_ms > 0 ? lock.stale_ms : staleMs);
+/**
+ * A lock file that cannot be read (between its exclusive create and its write) counts as held while it is young. Read
+ * as "no lock", it was taken from a holder that lived (audit 2026-11-22: wake.lock).
+ */
+export function unreadableLockYoung(file, staleMs) {
   try { return Date.now() - fs.statSync(file).mtimeMs < staleMs; } catch { return false; }
 }
 
+/** A token lock is held: its record lives by the holder's own stale time; an unreadable file while it is young. */
+function tokenLockLive(file, lock, staleMs) {
+  if (lock) return lockLive(lock, lock.stale_ms > 0 ? lock.stale_ms : staleMs);
+  return unreadableLockYoung(file, staleMs);
+}
+
 /**
- * Remove the lock only when it still carries `token`. The file is moved aside first (a rename gives each file to one
- * process), then read: a read followed by a remove would delete the lock that another process made in between. A lock
- * of another token is put back (link: never over a newer lock).
+ * Remove the lock only when it is still the record `same` accepts (the stale one the caller read). The file is moved
+ * aside first (a rename gives each file to one process), then read: a read followed by a remove would delete the lock
+ * that another process made in between. Another record is put back (link: never over a newer lock).
  */
-function removeIfToken(file, token) {
+export function removeLockIf(file, same) {
   const aside = `${file}.${randomBytes(4).toString('hex')}`;
   try { fs.renameSync(file, aside); } catch { return; }
-  if (readLock(aside)?.token !== token) {
+  if (!same(readLock(aside))) {
     try { fs.linkSync(aside, file); } catch { /* a newer lock is there */ }
   }
   fs.rmSync(aside, { force: true });
+}
+
+const removeIfToken = (file, token) => removeLockIf(file, (lock) => lock?.token === token);
+
+/**
+ * Rewrite a lock record in place when `mine(record)` holds; false when it does not (the lock is another holder's, or
+ * gone). Check and write go through one descriptor, so they touch the same file, never a lock that replaced it; the
+ * text is written over the old one and then cut to its length, so a reader never finds the file empty (a rewrite that
+ * truncated first did, and the reader took the lock of a live holder).
+ */
+export function rewriteLock(file, mine, rec) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r+');
+    let cur = null;
+    try { cur = JSON.parse(fs.readFileSync(fd, 'utf8')); } catch { /* unreadable: `mine` decides */ }
+    if (!mine(cur)) return false;
+    const text = JSON.stringify(rec);
+    fs.writeSync(fd, text, 0);
+    fs.ftruncateSync(fd, Buffer.byteLength(text));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/**
+ * The lock of one long-running process per file (`wake run`, `serve`): { pid, started_at, heartbeat_at }. One attempt:
+ * `{ handle }` when taken (a stale record is replaced: dead pid, or no heartbeat for `staleMs`), else `{ lock }`, the
+ * live holder's record (null while its file is still unreadable and young).
+ * handle.beat(): refresh the heartbeat; false when the lock is another process's now (this one stood still longer than
+ * `staleMs` and was replaced): the holder must stop, two of them would run. An unreadable file of our own is rewritten.
+ * handle.release(): remove our record.
+ */
+export function tryPidLock(file, { staleMs, pid = process.pid } = {}) {
+  const startedAt = new Date().toISOString();
+  const rec = () => ({ pid, started_at: startedAt, heartbeat_at: new Date().toISOString() });
+  if (!createExclusive(file, rec())) {
+    const lock = readLock(file);
+    const held = lock ? lock.pid !== pid && lockLive(lock, staleMs) : unreadableLockYoung(file, staleMs);
+    if (held) return { lock };
+    // Stale, unreadable for too long, or our own from an earlier run of this pid: replace exactly that record.
+    removeLockIf(file, (cur) => JSON.stringify(cur) === JSON.stringify(lock));
+    if (!createExclusive(file, rec())) return { lock: readLock(file) };
+  }
+  return {
+    handle: {
+      beat() {
+        const cur = readLock(file);
+        if (cur && cur.pid !== pid) return false;
+        // Ours, unreadable or gone (removed by hand): written again. A record made by another process in between is
+        // not touched (rewriteLock checks it on the descriptor, the create is exclusive); the next beat sees it.
+        if (!rewriteLock(file, (c) => !c || c.pid === pid, rec())) { try { createExclusive(file, rec()); } catch { /* next beat */ } }
+        return true;
+      },
+      release: () => removeLockIf(file, (cur) => cur?.pid === pid),
+    },
+  };
 }
 
 /**
@@ -78,20 +146,7 @@ export async function acquireTokenLock(file, { waitMs, staleMs, pollMs = TOKEN_L
   return {
     /** Refresh the heartbeat; false when the lock is no longer ours (replaced as stale): the holder must stop. */
     beat() {
-      // Check and write go through one descriptor: they touch the same file, never a lock that replaced ours.
-      let fd;
-      try {
-        fd = fs.openSync(file, 'r+');
-        if (JSON.parse(fs.readFileSync(fd, 'utf8')).token !== token) return false;
-        const text = JSON.stringify(rec());
-        fs.writeSync(fd, text, 0);
-        fs.ftruncateSync(fd, Buffer.byteLength(text));
-        return true;
-      } catch {
-        return false;
-      } finally {
-        if (fd !== undefined) fs.closeSync(fd);
-      }
+      return rewriteLock(file, (cur) => cur?.token === token, rec());
     },
     release() {
       if (readLock(file)?.token === token) removeIfToken(file, token);

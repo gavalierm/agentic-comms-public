@@ -1,3 +1,4 @@
+// keep: core
 // The service records which mail client and workflow version a sender runs on a machine; `comms clients` lists it.
 // A call without version headers keeps working and is recorded with nulls. Server side: the headers X-Comms-Client,
 // X-Workflow-Version and X-Comms-Machine (src/client sends them with every request).

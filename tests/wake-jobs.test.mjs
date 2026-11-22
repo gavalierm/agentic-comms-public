@@ -1,3 +1,4 @@
+// keep: core
 // Periodic jobs of the wake module (D-0023, D-0024): `jobs` in wake.json run through the shell at their interval next
 // to the long-poll, one run of a job at a time, with a time limit; a failing job is logged and never stops the module.
 // The module is imported as a namespace, so each test fails on its own assertion where the feature is missing.

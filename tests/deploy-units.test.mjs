@@ -1,3 +1,4 @@
+// keep: core
 // Generic prod units: no server values (user, home, paths), commands relative to WorkingDirectory from the server drop-in.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

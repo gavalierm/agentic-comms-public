@@ -696,7 +696,8 @@ test('schema 3: migration of a schema-2 sample keys topics and messages by brain
     const srv = await startServer({ dataDir: inst.dir });
     try {
       assert.deepEqual([srv.migration.migrated, srv.migration.steps], [true, ['2→3']]);
-      assert.match(path.basename(srv.migration.backup), /\.bak-2-/);
+      const baks = fs.readdirSync(path.dirname(inst.dir)).filter((d) => d.startsWith(`${path.basename(inst.dir)}.bak-2-`));
+      assert.deepEqual([baks, fs.existsSync(dir('migration-pending.json'))], [[path.basename(srv.migration.backup)], false], 'the step that ran twice has one backup, the one of its first attempt');
       assert.equal(JSON.parse(fs.readFileSync(dir('meta.json'), 'utf8')).schema, 3);
       assert.deepEqual(fs.readdirSync(dir('topics')).filter((f) => f.includes('__')), [], 'old topic files gone');
       assert.deepEqual([recOf(inst, null, 'box-1', P, T)?.holder, recOf(inst, null, 'unknown', P, 'src')?.holder], [RECIPIENT, SENDER_THREAD]);

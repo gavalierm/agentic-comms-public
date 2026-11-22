@@ -38,14 +38,16 @@ export function installPlan({ platform, instance, runArgs, node, bin, home, base
   if (platform === 'linux') {
     const dir = path.posix.join(env.XDG_CONFIG_HOME || path.posix.join(home, '.config'), 'systemd', 'user');
     const unit = path.posix.join(dir, n.unit);
+    // No user manager (no login session, container): fail before writing or removing, with the way out. For --remove
+    // too: without the manager the unit stayed enabled and its wake ran on, while the answer said `removed: true` and
+    // the unit file was gone (audit 2026-11-22). `disable` may fail after this check: a unit that is not there.
+    plan.before.push({ cmd: 'systemctl', args: ['--user', 'show-environment'], hint: 'používateľský systemd nebeží (chýba prihlásenie alebo XDG_RUNTIME_DIR); prihlás sa cez login/ssh, na serveri najprv loginctl enable-linger, alebo spúšťaj wake run v termináli' });
     if (remove) {
       plan.before.push({ cmd: 'systemctl', args: ['--user', 'disable', '--now', n.unit], ignoreFail: true });
       plan.remove.push(unit);
       plan.after.push({ cmd: 'systemctl', args: ['--user', 'daemon-reload'], ignoreFail: true });
       return plan;
     }
-    // No user manager (no login session, container): fail before writing, with the way out.
-    plan.before.push({ cmd: 'systemctl', args: ['--user', 'show-environment'], hint: 'používateľský systemd nebeží (chýba prihlásenie alebo XDG_RUNTIME_DIR); prihlás sa cez login/ssh, na serveri najprv loginctl enable-linger, alebo spúšťaj wake run v termináli' });
     plan.files.push({ path: unit, content: [
       '[Unit]',
       `Description=agentic-comms: budenie vlákien T3 (inštancia ${instance})`,
@@ -68,6 +70,9 @@ export function installPlan({ platform, instance, runArgs, node, bin, home, base
   if (platform === 'darwin') {
     const plist = path.posix.join(home, 'Library', 'LaunchAgents', `${n.label}.plist`);
     const domain = `gui/${uid}`;
+    // --remove needs the domain of the user: without it bootout fails like for an agent that is not loaded, and the
+    // plist was removed under an agent that still ran.
+    if (remove) plan.before.push({ cmd: 'launchctl', args: ['print', domain], hint: `launchd doména ${domain} nie je dostupná (chýba prihlásenie používateľa); agent ostáva zaregistrovaný` });
     plan.before.push({ cmd: 'launchctl', args: ['bootout', `${domain}/${n.label}`], ignoreFail: true });
     if (remove) { plan.remove.push(plist); return plan; }
     const log = path.posix.join(base, n.log);
@@ -115,7 +120,8 @@ export function installPlan({ platform, instance, runArgs, node, bin, home, base
     ].join('; ')), ignoreFail: true });
     plan.before.push({ stopWake: true });
     if (remove) {
-      plan.before.push({ ...ps(`Unregister-ScheduledTask -TaskName ${psq(n.task)} -Confirm:$false -ErrorAction SilentlyContinue`), ignoreFail: true });
+      // A task that is not there is fine; a task that cannot be unregistered is an error (it would start wake again).
+      plan.before.push(ps(`if (Get-ScheduledTask -TaskName ${psq(n.task)} -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName ${psq(n.task)} -Confirm:$false -ErrorAction Stop }`));
       plan.remove.push(loop);
       return plan;
     }
@@ -158,7 +164,7 @@ export function applyPlan(plan, { stopWake = () => {}, spawn = spawnSync } = {})
     const r = spawn(c.cmd, c.args, { encoding: 'utf8', windowsHide: true });
     if ((r.error || r.status !== 0) && !c.ignoreFail) errors.push(`${c.cmd} ${c.args.slice(0, 3).join(' ')}: ${c.hint || String(r.error?.message || r.stderr || `kód ${r.status}`).trim().split('\n')[0]}`);
   };
-  for (const c of plan.before) exec(c);
+  for (const c of plan.before) { if (errors.length) break; exec(c); }
   if (errors.length) return { ok: false, errors }; // nothing written when a precondition fails
   for (const f of plan.files) { fs.mkdirSync(path.dirname(f.path), { recursive: true }); fs.writeFileSync(f.path, f.content); }
   for (const r of plan.remove) fs.rmSync(r, { force: true });

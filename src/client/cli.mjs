@@ -1,19 +1,22 @@
 // CLI: `node bin/comms.mjs <command> [options]`. Output is one JSON object on
 // stdout; errors are JSON on stderr. Exit codes: 0 ok, 1 rejected/usage,
 // 2 comms unavailable, 3 instance mismatch.
-import { Client, CommsError, resolveConfig, TURN_TIMEOUT } from './index.mjs';
+import { Client, CommsError, resolveConfig, TURN_TIMEOUT, FINAL_STATUSES } from './index.mjs';
 import { parseDuration, readJson, LEVELS, REPLY_STATES, LEVEL_REMOVED_TEXT, MAX_TTL } from '../common/util.mjs';
 import { Store } from '../server/store.mjs';
-import { startServer, probe } from '../server/index.mjs';
+import { startServer, probe, serveLockFile, SERVE_LOCK_STALE_MS } from '../server/index.mjs';
+import { readLock, lockLive, alive } from '../common/lock.mjs';
 import { socketPath } from '../common/paths.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { selfRestartEnabled, watchInstall } from '../common/selfrestart.mjs';
+import { selfRestartEnabled, installBaseline, watchInstall } from '../common/selfrestart.mjs';
 import { wakeStatus } from '../wake/lock.mjs';
 import { resolveWakeConfig } from '../wake/index.mjs';
 
 const WAKE_BIN = fileURLToPath(new URL('../../bin/wake.mjs', import.meta.url));
+const WAKE_RESTART_MIN_MS = 1000;
+const WAKE_RESTART_MAX_MS = 60_000;
 
 const USAGE = `Použitie: comms <príkaz> [voľby]
 
@@ -35,6 +38,7 @@ Správy (vyžadujú kľúč: --key, COMMS_KEY alebo "key" v --config; model poš
   inak jediná otvorená téma iného brainu (potvrdenie nesie resolved: <meno>@<stroj>), viac → 409 s ambiguous.
   send --to <adresa> | --project <p> --topic <t> | --persona <meno> [--project <p> [--topic <t>]] | --maintainer | --to-thread <id>
        --level blocker|steer|assist --text <text|-> [--from-project <p> --from-topic <t>] [--ttl <dĺžka>] [--supersede-key <kľúč>]
+       [--no-queue] [--op-id <id>]
                                                   nová správa (odpoveď ide cez resolve); potvrdenie { id, status, wait_due_at }
                                                   adresa: projekt+téma, alebo persona (+projekt, +téma); persona bez
                                                   témy, ktorú vlastní, ide do hlavného vlákna persony (@<persona>/main)
@@ -44,6 +48,10 @@ Správy (vyžadujú kľúč: --key, COMMS_KEY alebo "key" v --config; model poš
                                                   predvolené ttl: blocker a steer 5m, assist 30m (instance.json ttl.<úroveň>)
                                                   --supersede-key <kľúč>: nová správa s rovnakým kľúčom od toho istého odosielateľa na tú istú adresu nahradí ešte neprevzatú
                                                   (blocker s kľúčom vytvorí oznam až po neprevzatí v lehote)
+                                                  --no-queue: pri nedostupnej pošte sa správa NEZARADÍ do outboxu: kód 2 („comms unavailable … (not queued)“),
+                                                  nič neostane; služba ju odmietne aj vtedy, keď k nej dôjde po lehote klienta (--timeout)
+                                                  --op-id <id>: ID tohto zápisu od volajúceho (client_op_id, 1–100 znakov z písmen, číslic a ._:-); opakovaný príkaz
+                                                  s rovnakým ID vráti prvú správu (replayed: true), druhá nevznikne; platí aj pre resolve, settle, ack (jedno id), withdraw
   receive --project <p> --topic <t> | --persona <meno> | --thread <id> [--id <id> ...]
                                                   čakajúce správy (pending); čítanie tela = prevzatie (picked); odpoveď a steer sú tým vybavené (done/read);
                                                   --id: iba zadané správy, aj prevzaté či konečné (telo odosielateľovi a schránke, opakovateľne)
@@ -52,7 +60,8 @@ Správy (vyžadujú kľúč: --key, COMMS_KEY alebo "key" v --config; model poš
                                                   bez odpovede (settled); otázka a čakám sú priebežné odpovede s textom; --cancels: nová konečná odpoveď
                                                   nahradí tvoju predchádzajúcu. Pri uzavretej téme odosielateľa: 200, answer_delivered false
   settle --id <id> [schránka]                     resolve hotovo bez textu (vybavené bez odpovede)
-  ack --id <id> [--id <id> ...] [schránka]        resolve hotovo s ack: potvrdená bez odpovede, iba prevzatá (picked); po priebežnej odpovedi 409
+  ack --id <id> [--id <id> ...] [schránka]        resolve hotovo s ack: potvrdená bez odpovede, iba prevzatá (picked); po priebežnej odpovedi 409;
+                                                  viac id: skúsi každé, pri odmietnutí kód 1 a details.results s výsledkom každého id
   withdraw --id <id>                              odosielateľ stiahne svoju nekonečnú správu (done/withdrawn)
                                                   schránka: --project <p> --topic <t> | --persona <meno> | --thread <id> (predvolene vlákno klienta)
                                                   resolve, settle, ack a withdraw nesú client_op_id; pri nedostupnej pošte idú do outboxu
@@ -91,7 +100,8 @@ Správy (vyžadujú kľúč: --key, COMMS_KEY alebo "key" v --config; model poš
                  nová registrácia bez --close ju znovu otvorí
   events [--since <n>|latest] [--wait <ms>]       udalosti budenia novej správy a odpovede (long-poll)
   flush                                           odošle odchádzajúcu schránku (outbox): 409 s konečným stavom zahodí („already <resolution>“),
-                                                  iné odmietnutie presunie do rejected/; pri inom modeli pošty ostane celá;
+                                                  iné odmietnutie presunie do rejected/ a služba zapíše riadok vláknu, ktoré zápis zaradilo (recent);
+                                                  401 (kľúč tohto klienta) a iný model pošty: outbox ostane celý; posiela iba položky svojho kľúča;
                                                   jeden flush naraz: keď iný ešte beží po lehote, vráti busy: true a nič nepošle
   clients                                         verzie pošty a workflow podľa odosielateľa (persony) a stroja, ako ich služba videla
                                                   (comms_version a workflow_version null: starý klient bez verzie alebo workflow ju neposlal)
@@ -103,8 +113,8 @@ Spoločné voľby: --instance <meno> | --data-dir <cesta> | --config <súbor.jso
 const FLAGS_WITH_VALUE = new Set(['instance', 'data-dir', 'config', 'url', 'key', 'thread', 'outbox', 'timeout', 'client-dir', 'instance-id',
   'sender', 'tcp', 'project', 'topic', 'level', 'text', 'wait-for', 'cancels', 'supersede-key', 'from-project', 'from-topic', 'to-thread', 'id', 'notice', 'decision', 'target',
   'subject', 'holder', 'holder-mode', 'since', 'wait', 'persona', 'visibility', 'holder-machine', 'machine', 'ttl', 'state', 'opened-at', 'next', 'resume-at', 'waiting-operator', 'discussion',
-  'topics', 'due-at', 'base-s', 'brain', 'brain-name', 'to']);
-const BOOL_FLAGS = new Set(['maintainer', 'no-start', 'all', 'help', 'json', 'wake', 'main', 'no-self-restart', 'takeover', 'release', 'close', 'due']);
+  'topics', 'due-at', 'base-s', 'brain', 'brain-name', 'to', 'op-id']);
+const BOOL_FLAGS = new Set(['maintainer', 'no-start', 'all', 'help', 'json', 'wake', 'main', 'no-self-restart', 'takeover', 'release', 'close', 'due', 'no-queue']);
 
 export function parseArgs(argv) {
   const out = { _: [], id: [] };
@@ -199,19 +209,30 @@ async function run(cmd, args, cfg, io) {
     case 'serve': {
       requireInstance(store, cfg);
       const log = (m) => io.stderr.write(`[comms ${new Date().toISOString()}] ${m}\n`);
+      const cfgPath = args.config || process.env.COMMS_CONFIG || null;
+      // Taken before the start (two small reads, once per process): see installBaseline.
+      const baseline = installBaseline({ files: args.wake && !cfgPath ? [path.join(cfg.dataDir, 'wake.json')] : [] });
       let srv;
+      // The signal handlers come before the start: a stop that reaches a service inside its start (comms stop signals
+      // the holder of the serve lock) ends it after the migration and the repair, which run in one piece, not inside.
+      let stop = () => process.exit(0);
+      const onSignal = () => stop();
+      for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, onSignal);
       try {
-        srv = await startServer({ dataDir: cfg.dataDir, tcp: args.tcp ? parseTcp(args.tcp) : null, log });
+        srv = await startServer({ dataDir: cfg.dataDir, tcp: args.tcp ? parseTcp(args.tcp) : null, log, onLost: () => stop() });
       } catch (e) {
+        for (const sig of ['SIGINT', 'SIGTERM']) process.off(sig, onSignal);
         if (e.code === 'ALREADY_RUNNING') {
           // The running service keeps its own options: a requested --wake/--tcp is not started, and that is an error.
           if (args.wake || args.tcp) throw new CommsError('ALREADY_RUNNING', 'služba už beží; --wake a --tcp sa NESPUSTILI (zastavte službu: comms stop)');
-          io.stdout.write(JSON.stringify({ already_running: true, ...(e.health || {}) }) + '\n');
+          io.stdout.write(JSON.stringify({ already_running: true, ...(e.health || { answers: false, pid: e.pid }) }) + '\n');
           return undefined;
         }
         throw e;
       }
       let wake = null;
+      let wakeTimer = null;
+      let stopping = false;
       if (args.wake) {
         // Optional: run the wake module (P-043) next to the service; it stays a separate process.
         // The child does not self-restart; this process watches for it (revision and wake.json).
@@ -219,14 +240,31 @@ async function run(cmd, args, cfg, io) {
         // --no-start: the service is this process; a child that starts its own when it goes away outlives the stop.
         const forward = [];
         for (const name of ['config', 'machine', 'instance', 'key']) if (args[name] != null) forward.push(`--${name}`, String(args[name]));
-        wake = spawn(process.execPath, [WAKE_BIN, 'run', '--data-dir', cfg.dataDir, ...forward, '--no-self-restart', '--no-start'], { stdio: ['ignore', 'ignore', 'inherit'], windowsHide: true });
-        wake.on('exit', (code) => { log(`wake skončil (${code})`); wake = null; });
+        // --with-parent: the child's stdin is a pipe of this process; it closes when this process ends, also by
+        // SIGKILL. A child that outlived a killed serve held the wake lock with the old code, and the wake of the next
+        // serve waited behind it.
+        // A child that ends by itself (crash) is started again; nothing else guards it and the instance stood without
+        // wake. Wait before the start: 1 s, doubled up to 60 s, back to 1 s after a run of a minute.
+        let wait = WAKE_RESTART_MIN_MS / 2;
+        const startWake = () => {
+          const at = Date.now();
+          wake = spawn(process.execPath, [WAKE_BIN, 'run', '--data-dir', cfg.dataDir, ...forward, '--no-self-restart', '--no-start', '--with-parent'], { stdio: ['pipe', 'ignore', 'inherit'], windowsHide: true });
+          wake.stdin.on('error', () => {}); // nothing is written; the pipe only shows that this process lives
+          wake.on('exit', (code) => {
+            wake = null;
+            if (stopping) { log(`wake skončil (${code})`); return; }
+            wait = Date.now() - at > WAKE_RESTART_MAX_MS ? WAKE_RESTART_MIN_MS : Math.min(wait * 2, WAKE_RESTART_MAX_MS);
+            log(`wake skončil (${code}); spúšťam ho znova o ${wait} ms`);
+            wakeTimer = setTimeout(startWake, wait);
+          });
+        };
+        startWake();
       }
       // Stopping the service ends wake too: wait for the child (SIGKILL after 5 s), then exit.
-      let stopping = false;
-      const stop = () => {
+      stop = () => {
         if (stopping) return;
         stopping = true;
+        clearTimeout(wakeTimer);
         const w = wake;
         const ended = w ? new Promise((done) => {
           const t = setTimeout(() => { try { w.kill('SIGKILL'); } catch { /* gone */ } }, 5000);
@@ -235,14 +273,10 @@ async function run(cmd, args, cfg, io) {
         }) : null;
         Promise.all([ended, srv.close()]).then(() => process.exit(0));
       };
-      const cfgPath = args.config || process.env.COMMS_CONFIG || null;
       if (selfRestartEnabled(args, process.env, cfgPath ? readJson(path.resolve(cfgPath), {}) : null, store.instance())) {
-        const files = args.wake && !cfgPath ? [path.join(cfg.dataDir, 'wake.json')] : [];
-        const watch = watchInstall({ files, log, onChange: stop });
+        const watch = watchInstall({ baseline, log, onChange: stop });
         log(watch ? `samoreštart: revízia ${watch.revision ?? 'bez .git'}` : 'samoreštart: bez .git, nekontroluje sa');
       }
-      process.on('SIGINT', stop);
-      process.on('SIGTERM', stop);
       await new Promise(() => {}); // run until signalled
       return undefined;
     }
@@ -250,10 +284,15 @@ async function run(cmd, args, cfg, io) {
       requireInstance(store, cfg);
       const info = store.serverInfo();
       const h = await probe(socketPath(cfg.dataDir));
-      if (!h) { store.clearServerInfo(); return { stopped: false, note: 'služba nebeží' }; }
-      const pid = info ? info.pid : h.pid;
+      // No answer is not "not running": a service that stands still (or still starts) holds the serve lock. It gets
+      // the signal too; said "not running", it went on and its server.json was gone.
+      const held = h ? null : readLock(serveLockFile(cfg.dataDir));
+      const silent = held && lockLive(held, SERVE_LOCK_STALE_MS) ? held.pid : null;
+      if (!h && !silent) { store.clearServerInfo(); return { stopped: false, note: 'služba nebeží' }; }
+      const pid = silent ?? (info ? info.pid : h.pid);
       try { process.kill(pid, 'SIGTERM'); } catch (e) { throw new CommsError('ERROR', `nepodarilo sa zastaviť proces ${pid}: ${e.message}`); }
-      for (let i = 0; i < 40 && await probe(socketPath(cfg.dataDir)); i++) await new Promise((r) => setTimeout(r, 50));
+      for (let i = 0; i < 40 && (silent ? alive(pid) : await probe(socketPath(cfg.dataDir))); i++) await new Promise((r) => setTimeout(r, 50));
+      if (silent && alive(pid)) return { stopped: false, pid, signalled: true, note: `služba neodpovedá; proces ${pid} dostal SIGTERM a skončí, keď sa pohne` };
       return { stopped: true, pid };
     }
   }
@@ -286,12 +325,13 @@ async function run(cmd, args, cfg, io) {
       let text = args.text;
       if (text === '-') text = await readAll(io.stdin);
       return client.send({
+        ...opId(args),
         project: to ? to.project : args.project || null, topic: to ? to.topic : args.topic || null, persona: args.persona || null,
         ...(to && to.brain ? { brain: to.brain } : {}), ...(to && to.machine ? { machine: to.machine } : {}), ...(args.maintainer ? { maintainer: true } : {}), ...(args.toThread ? { to_thread: args.toThread } : {}), level: args.level, text,
         from_project: args.fromProject || null, from_topic: args.fromTopic || null,
         ...(args.ttl != null ? { ttl: args.ttl } : {}),
         ...(args.supersedeKey != null ? { supersede_key: args.supersedeKey } : {}),
-      });
+      }, { queue: !args.noQueue });
     }
     case 'message':
       if (!args.id.length) throw new CommsError('USAGE', 'chýba voľba --id');
@@ -307,22 +347,38 @@ async function run(cmd, args, cfg, io) {
       if ((text == null || !String(text).trim()) && args.state !== 'hotovo') throw new CommsError('USAGE', `priebežná odpoveď (${args.state}) musí mať --text`);
       if (args.cancels != null && (args.state !== 'hotovo' || text == null)) throw new CommsError('USAGE', '--cancels nahrádza konečnú odpoveď: --state hotovo a --text');
       return client.resolve({
+        ...opId(args),
         id: args.id[0], state: args.state, ...(text != null ? { text } : {}), ...mailboxOf(args, cfg),
         ...(args.waitFor != null ? { wait_for: args.waitFor } : {}), ...(args.cancels != null ? { cancels: args.cancels } : {}),
       });
     }
     case 'settle':
       if (args.id.length !== 1) throw new CommsError('USAGE', 'settle vybaví jednu správu: zadajte jedno --id');
-      return client.resolve({ id: args.id[0], state: 'hotovo', ...mailboxOf(args, cfg) });
+      return client.resolve({ ...opId(args), id: args.id[0], state: 'hotovo', ...mailboxOf(args, cfg) });
     case 'ack': {
       if (!args.id.length) throw new CommsError('USAGE', 'zadaj aspoň jedno --id');
+      if (args.id.length === 1) return client.resolve({ ...opId(args), id: args.id[0], state: 'hotovo', ack: true, ...mailboxOf(args, cfg) });
+      // Every id is tried: the command stopped at the first refusal, and its repeat stopped at the first id again
+      // (now "already acked"), so the ids behind a refused one were never reached (audit 2026-11-22, M24).
       const results = [];
-      for (const id of args.id) results.push(await client.resolve({ id, state: 'hotovo', ack: true, ...mailboxOf(args, cfg) }));
-      return args.id.length === 1 ? results[0] : { results };
+      let refused = 0;
+      for (const id of args.id) {
+        try {
+          results.push(await client.resolve({ id, state: 'hotovo', ack: true, ...mailboxOf(args, cfg) }));
+        } catch (e) {
+          if (e.code !== 'REJECTED') throw e;
+          // Already final (the repeat of this command, or settled another way): what the ack wanted holds.
+          if (e.status === 409 && FINAL_STATUSES.includes(e.data?.status)) { results.push({ id, already: true, status: e.data.status, resolution: e.data.resolution || null }); continue; }
+          refused += 1;
+          results.push({ id, error: e.message, status: e.status ?? null, ...(e.data ? { details: e.data } : {}) });
+        }
+      }
+      if (refused) throw new CommsError('REJECTED', `ack: ${refused} z ${args.id.length} správ odmietnutých, ostatné sú vybavené (details.results)`, { status: 409, data: { results } });
+      return { results };
     }
     case 'withdraw':
       if (args.id.length !== 1) throw new CommsError('USAGE', 'withdraw stiahne jednu správu: zadajte jedno --id');
-      return client.withdraw({ id: args.id[0] });
+      return client.withdraw({ ...opId(args), id: args.id[0] });
     case 'obligations': {
       if (args.due) return client.due();
       const q = { thread: args.thread || cfg.threadId || null, topics: args.topics || null, project: args.project || null, persona: args.persona || null, since: args.since ?? null, ...brainOf(cfg) };
@@ -363,8 +419,12 @@ async function run(cmd, args, cfg, io) {
       try { await client.flushOutbox(); } catch (e) { if (e.code === 'MODEL_MISMATCH' || e.code === 'INSTANCE_MISMATCH') throw e; /* outbox stays, reported by flush */ }
       const q = { project: args.project, topic: args.topic, thread: args.thread, persona: args.persona, ...brainOf(cfg) };
       // One `--id`: that message in any status (receive?id, 1d); more: only those of the pending ones.
-      if (args.id.length === 1) return client.receive({ ...q, id: args.id[0] });
-      return client.receive({ ...q, ids: args.id.length ? args.id.join(',') : null });
+      const query = args.id.length === 1 ? { ...q, id: args.id[0] } : { ...q, ids: args.id.length ? args.id.join(',') : null };
+      // The bodies go out before the pickup is confirmed: a client stopped in between leaves the mail pending.
+      const res = await client.receive(query, { confirm: false });
+      io.stdout.write(JSON.stringify({ ...res, messages: (res.messages || []).map(({ pickup: _p, ...m }) => m) }, null, 2) + '\n');
+      await client.confirmReceive(query, res);
+      return undefined;
     }
     case 'count':
       if (!args.thread && !args.persona) need('project', 'topic');
@@ -401,6 +461,17 @@ async function run(cmd, args, cfg, io) {
     default:
       throw new CommsError('USAGE', `neznámy príkaz „${cmd}“`);
   }
+}
+
+/**
+ * `--op-id <id>`: the caller's id of this one write (the `client_op_id`). The service answers a repeated id with the
+ * first result (`replayed: true`), so a caller whose client was stopped before it answered repeats the command with
+ * the same id and no second message or reply is made. One id per write, never reused for another one.
+ */
+function opId(args) {
+  if (args.opId == null) return {};
+  if (!/^[A-Za-z0-9._:-]{1,100}$/.test(args.opId)) throw new CommsError('USAGE', '--op-id: 1–100 znakov z písmen, číslic a ._:-');
+  return { client_op_id: args.opId };
 }
 
 /** Mailbox of resolve/settle/ack/message: project+topic, persona, else the thread (--thread or the client's thread). */

@@ -4,7 +4,7 @@
 // project + topic (docs/MODEL.md, model 3); every lookup of a record goes through resolveKey() (moved_to).
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { LEVELS, REPLY_STATES, FINAL_REPLY_STATE, LEVEL_REMOVED_TEXT, DEFAULT_TTL, MAX_TTL, isValidName, isValidThread, newId, nowIso, textHash, HttpError, PERSONA_MAIN_TOPIC, personaProject, normalizeMachine, parseDuration, discussionOpen, turnFresh, DISCUSSION_HELD_LEVELS, readJson } from '../common/util.mjs';
+import { LEVELS, REPLY_STATES, FINAL_REPLY_STATE, LEVEL_REMOVED_TEXT, DEFAULT_TTL, MAX_TTL, isValidName, isValidThread, newId, nowIso, textHash, HttpError, PERSONA_MAIN_TOPIC, personaProject, normalizeMachine, parseDuration, discussionOpen, turnFresh, DISCUSSION_HELD_LEVELS, readJson, PICKUP_UNCONFIRMED } from '../common/util.mjs';
 import { notifyOperator } from '../notify/index.mjs';
 import { MAIL_MODEL, HISTORY_MAX, transition, findTransition, isFinal, stateOf } from './lifecycle.mjs';
 import { topicKey, sameTopicKey } from './store.mjs';
@@ -92,8 +92,12 @@ export const WAIT_MAX_RINGS = 4;
 /** Wait reasons that ring once: the sender is told, then decides (the message cannot progress by itself). */
 const ONE_SHOT_WAITS = ['undelivered', 'recipient-closed', 'unanswered'];
 export const OPS_MAX = 10;
+/** How far back the redo of a cut step looks for its event (hasEvent): a stop is finished at the next start or retry. */
+const REDO_EVENTS = 200;
 export const RECENT_MAX = 200;
 const OP_ID_RE = /^[A-Za-z0-9._:-]{1,100}$/;
+/** Writes a client queues in its outbox (client OUTBOX_OPS): path → operation name of the row of a refused one. */
+const QUEUED_OPS = { '/send': 'send', '/resolve': 'resolve', '/withdraw': 'withdraw' };
 
 /** Decision written onto an open notice when its message ends (I6). */
 const NOTICE_DECISION = { reply: 'answered', settled: 'settled', acked: 'acked', read: 'read', withdrawn: 'withdrawn', discarded: 'discarded', undelivered: 'undelivered', superseded: 'superseded' };
@@ -134,6 +138,7 @@ export class Service {
     const tick = () => {
       try { this.checkExpired(); } catch (e) { this.log(`expiry check failed: ${e.message}`); }
       try { this.checkOpenQuestions(); } catch (e) { this.log(`open question check failed: ${e.message}`); }
+      this.onTick?.();
     };
     tick();
     this.timer = setInterval(tick, intervalMs);
@@ -194,7 +199,12 @@ export class Service {
    */
   apply(m, to, op, by, opts = {}) {
     transition(m, to, op, by, opts);
+    // The sender's one-shot wait goes with the status in one write (transition cleared the old wait): a second write
+    // that a stop cut off left an undelivered message whose sender was never told (audit 2026-11-22).
+    if (opts.waitNow) this.waitDueNow(m, opts.waitNow);
     this.store.saveMessage(m);
+    // Message first, then its notices: a stop between them leaves an open notice of a final message, which repair()
+    // closes at the next start and decide() closes when the operator meets it.
     if (isFinal(m.status)) this.closeNotices(m);
     return m;
   }
@@ -302,6 +312,9 @@ export class Service {
   addRecent(key, row) {
     if (!key) return null;
     const rec = this.store.threadRecord(key);
+    // A row is written before the message's record (resolve, withdraw), so a step repeated after a stop finds it here.
+    const same = (rec.recent || []).find((r) => r.kind === row.kind && r.id === row.id);
+    if (same) return same;
     const full = { seq: this.nextRecentSeq(), at: nowIso(), ...row };
     rec.recent = [...(rec.recent || []), full].slice(-RECENT_MAX);
     this.store.saveThreadRecord(rec);
@@ -425,6 +438,10 @@ export class Service {
     const brain = requestBrain(body.brain, ctx);
     if (!brain) throw new HttpError(400, 'registrácia témy vyžaduje brain (X-Comms-Brain alebo brain): téma je brain + stroj + projekt + téma (model 3)');
     const open = this.openTopic(brain, project, topic);
+    // A move of this record that stopped between its writes is finished first. A registration that came before the next
+    // start wrote the record anew without its source, and repair() never found the mail left under the old key (audit
+    // 2026-11-22, M19).
+    const finished = open ? this.finishMove(open) : null;
     // A registration that names no machine at all keeps the open record's machine (no move); `unknown` only without one.
     const machine = normalizeMachine(body.machine) || normalizeMachine(holder_machine) || normalizeMachine(ctx.machine) || (open ? open.machine : UNKNOWN_MACHINE);
     const exact = this.store.topic({ brain, machine, project, topic });
@@ -485,7 +502,7 @@ export class Service {
       moved_from: source ? topicKey(source) : null,
     };
     this.store.saveTopic(rec);
-    const out = { registered: true, created: !base, topic: rec };
+    const out = { registered: true, created: !base, topic: rec, ...(finished ? { moved: finished } : {}) };
     if (source) {
       out.moved = this.moveTopicMail(source, rec);
       out.moved_from = whereLabel(source);
@@ -626,13 +643,69 @@ export class Service {
     if (opId) {
       const prevId = this.opsIndex().get(opId);
       const prev = prevId ? this.store.message(prevId) : null;
+      // The first send stopped after its first write: finish it here, never deliver a second message.
+      if (prev && prev.delivering) this.finishSend(prev);
       const replay = this.replayOp(prev, opId, 'send');
       if (replay) return replay;
     }
+    // `not_after` (send --no-queue): the sender gave up at that time and delivers another way; a send that reaches a
+    // stalled service later must not arrive as well. Nothing is written.
+    if (present(body.not_after) && Date.now() > Date.parse(body.not_after)) throw new HttpError(409, `správa prišla po lehote odosielateľa (not_after ${body.not_after}): odosielateľ ju už nečaká, nezapísaná`, { not_after: body.not_after });
     if (present(body.reply_to)) throw new HttpError(400, 'odpoveď sa posiela cez resolve (id pôvodnej správy, stav, text), nie cez send s reply_to');
     if (present(body.reply_state)) throw new HttpError(400, 'stav odpovede (reply_state) patrí resolve, nie send');
     if (present(body.cancels)) throw new HttpError(400, 'zrušenie konečnej odpovede ide cez resolve s cancels na pôvodnú správu');
     return this.deliver(sender, body, opId, ctx);
+  }
+
+  /** The confirmation of a send (HTTP table in docs/MODEL.md); `extra` are the fields of one address kind. */
+  sendResult(msg, extra = {}) {
+    return { id: msg.id, status: msg.status, level: msg.level, notice_id: msg.notice_id, expires_at: msg.expires_at || null, wait_due_at: msg.wait_due_at || null, ...(msg.to_thread ? { to_thread: msg.to_thread } : {}), ...extra };
+  }
+
+  /**
+   * First write of a new message. The client_op_id goes with it, in the same write: recorded only by the last write, a
+   * send that stopped in between was repeated by the outbox as a second message (audit 2026-11-22, M4). `delivering`
+   * marks that the steps after this write (event, operator notice) are not confirmed yet; endSend clears it, and a
+   * repeated send or repair() at the next start finishes a message that still carries it (finishSend).
+   */
+  beginSend(msg, opId) {
+    msg.delivering = true;
+    this.recordOp(msg, opId, 'send', null);
+    this.store.saveMessage(msg);
+  }
+
+  /** Last write of a send: the confirmation is stored with the op, the message is delivered. */
+  endSend(msg, opId, result) {
+    delete msg.delivering;
+    const rec = opId ? (msg.ops || []).find((o) => o.client_op_id === opId && o.op === 'send') : null;
+    if (rec) rec.result = result;
+    this.store.saveMessage(msg);
+    return result;
+  }
+
+  /**
+   * Finish a send that stopped after its first write (`delivering`): the steps of afterDelivery that are not there yet
+   * (the event is looked up, so the bell does not ring twice), the notice of a held message, then the confirmation.
+   */
+  finishSend(msg) {
+    const op = (msg.ops || []).find((o) => o.op === 'send') || null;
+    if (msg.status === 'held') this.heldNotice(msg, { redo: true });
+    else if (msg.status === 'pending') this.afterDelivery(msg, { redo: true });
+    this.endSend(msg, op ? op.client_op_id : null, this.sendResult(msg, this.dialogNote(msg)));
+    this.log(`send ${msg.id} finished after a stop (${msg.status})`);
+    return msg;
+  }
+
+  /** The operator notice of a held message (`unregistered-topic`); `redo`: an open one of this message is reused. */
+  heldNotice(msg, { redo = false } = {}) {
+    if (msg.notice_id) return;
+    const open = redo ? this.store.notices((n) => n.state === 'open' && n.kind === 'unregistered-topic' && n.message_id === msg.id)[0] : null;
+    const notice = open || this.createNotice({
+      kind: 'unregistered-topic',
+      title: msg.private_owner ? `Súkromná téma persony ${msg.private_owner}: ${msg.project}/${msg.topic} (doručiť = do hlavného vlákna persony)` : `Nová téma? / presmerovať: ${msg.project}/${msg.topic}`,
+      message: msg,
+    });
+    msg.notice_id = notice.id;
   }
 
   deliver(sender, body, opId, ctx = {}) {
@@ -676,13 +749,10 @@ export class Service {
       msg.to_thread = to_thread;
       msg.to_thread_machine = machine;
       transition(msg, 'pending', 'send', 'thread', { at: created_at });
-      this.store.saveMessage(msg);
+      this.beginSend(msg, opId);
       this.afterDelivery(msg);
-      const result = { id: msg.id, status: msg.status, level, notice_id: msg.notice_id, expires_at: msg.expires_at, wait_due_at: msg.wait_due_at || null, to_thread: msg.to_thread, ...this.dialogNote(msg) };
-      this.recordOp(msg, opId, 'send', result);
-      this.store.saveMessage(msg);
       this.log(`thread ${msg.id} → vlákno ${msg.to_thread} (${machine})`);
-      return result;
+      return this.endSend(msg, opId, this.sendResult(msg, this.dialogNote(msg)));
     }
     if (maintainer === true) {
       // Maintainer address (operator 2026-11-16): the T3 thread of the workflow maintainer, set as maintainer.thread in
@@ -694,13 +764,10 @@ export class Service {
       msg.to_thread = mt.thread;
       msg.to_thread_machine = mt.machine;
       transition(msg, 'pending', 'send', 'thread', { at: created_at });
-      this.store.saveMessage(msg);
+      this.beginSend(msg, opId);
       this.afterDelivery(msg);
-      const result = { id: msg.id, status: msg.status, level, notice_id: msg.notice_id, expires_at: msg.expires_at, wait_due_at: msg.wait_due_at || null, to_thread: msg.to_thread, ...this.dialogNote(msg) };
-      this.recordOp(msg, opId, 'send', result);
-      this.store.saveMessage(msg);
       this.log(`maintainer ${msg.id} → vlákno ${msg.to_thread}`);
-      return result;
+      return this.endSend(msg, opId, this.sendResult(msg, this.dialogNote(msg)));
     }
     if (persona != null) {
       // Persona address (P-045): persona [+ project [+ topic]]. Delivered to the topic only when the persona owns it (and,
@@ -739,28 +806,20 @@ export class Service {
         msg.to_brain_name = t ? t.brain_name || null : (msg.to_brain === fromBrain ? brainNameOf(ctx.brain_name) : null);
         msg.address = addr;
         transition(msg, 'held', 'send', 'thread', { at: created_at });
-        const notice = this.createNotice({
-          kind: 'unregistered-topic',
-          title: t ? `Súkromná téma persony ${t.persona}: ${project}/${topic} (doručiť = do hlavného vlákna persony)` : `Nová téma? / presmerovať: ${project}/${topic}`,
-          message: msg,
-        });
-        msg.notice_id = notice.id;
-        const result = { id: msg.id, status: msg.status, level, notice_id: notice.id, expires_at: msg.expires_at, wait_due_at: msg.wait_due_at || null, project_known: this.projectKnown(project, fromBrain) };
-        this.recordOp(msg, opId, 'send', result);
-        this.store.saveMessage(msg);
+        // The message first, then its notice: a notice written first and cut there named a message that never existed,
+        // and no decision could close it (409 for each, audit 2026-11-22, M7).
+        this.beginSend(msg, opId);
+        this.heldNotice(msg);
         this.log(`held ${msg.id} for ${t ? 'private' : 'unregistered'} ${project}/${topic}`);
-        return result;
+        return this.endSend(msg, opId, this.sendResult(msg, { project_known: this.projectKnown(project, fromBrain) }));
       }
       setRecipient(msg, t);
       resolved = r.resolved;
     }
     transition(msg, 'pending', 'send', 'thread', { at: created_at });
-    this.store.saveMessage(msg);
+    this.beginSend(msg, opId);
     this.afterDelivery(msg);
-    const result = { id: msg.id, status: msg.status, level, notice_id: msg.notice_id, expires_at: msg.expires_at, wait_due_at: msg.wait_due_at || null, ...(resolved ? { resolved } : {}), ...this.dialogNote(msg) };
-    this.recordOp(msg, opId, 'send', result);
-    this.store.saveMessage(msg);
-    return result;
+    return this.endSend(msg, opId, this.sendResult(msg, { ...(resolved ? { resolved } : {}), ...this.dialogNote(msg) }));
   }
 
   /**
@@ -847,7 +906,7 @@ export class Service {
     setRecipient(msg, live);
     if (msg.status === 'held') transition(msg, 'pending', 'decide', 'operator');
     else transition(msg, 'pending', 'send', 'thread', { at: msg.created_at });
-    this.store.saveMessage(msg);
+    this.beginSend(msg, opId);
     let warning = null;
     if (!live) {
       warning = `persona ${persona} has no main thread yet; the message waits`;
@@ -857,10 +916,7 @@ export class Service {
       }
     }
     this.afterDelivery(msg);
-    const result = { id: msg.id, status: msg.status, level: msg.level, notice_id: msg.notice_id, expires_at: msg.expires_at || null, wait_due_at: msg.wait_due_at || null, ...(warning ? { warning } : {}) };
-    this.recordOp(msg, opId, 'send', result);
-    this.store.saveMessage(msg);
-    return result;
+    return this.endSend(msg, opId, this.sendResult(msg, warning ? { warning } : {}));
   }
 
   /**
@@ -887,12 +943,13 @@ export class Service {
   }
 
   /** Wake events and operator notices once a new message is pending in a mailbox. */
-  afterDelivery(msg) {
+  afterDelivery(msg, { redo = false } = {}) {
     if (msg.supersede_key) this.supersede(msg);
     const t = msg.to_thread ? null : this.resolveKey(recipientTopicKey(msg));
     // Events never carry the body (P-043); `text_hash` lets the wake module detect repeats. A message addressed to a
-    // thread (maintainer) rings that thread on its machine.
-    this.emitEvent({
+    // thread (maintainer) rings that thread on its machine. `redo` (a delivery finished after a stop): only what is
+    // not there yet, so the event is not written twice and the blocker gets no second notice.
+    if (!(redo && this.hasEvent(msg.id, msg.level))) this.emitEvent({
       type: msg.level, ...eventBase(msg),
       ...(msg.to_thread
         ? { holder: msg.to_thread, holder_mode: null, holder_machine: msg.to_thread_machine || null }
@@ -900,10 +957,16 @@ export class Service {
     });
     // A keyed blocker (repeated by a script) raises its notice only when nobody picked it up: checkExpired.
     if (msg.level === 'blocker' && !msg.supersede_key && !msg.notice_id) {
-      const notice = this.createNotice({ kind: 'blocker', title: msg.to_thread ? `Blocker pre vlákno ${msg.to_thread}` : `Blocker pre tému ${msg.project}/${msg.topic}`, message: msg });
+      const open = redo ? this.store.notices((n) => n.state === 'open' && n.kind === 'blocker' && n.message_id === msg.id)[0] : null;
+      const notice = open || this.createNotice({ kind: 'blocker', title: msg.to_thread ? `Blocker pre vlákno ${msg.to_thread}` : `Blocker pre tému ${msg.project}/${msg.topic}`, message: msg });
       msg.notice_id = notice.id;
       this.store.saveMessage(msg);
     }
+  }
+
+  /** A recent event (the last REDO_EVENTS) of this type exists for the message: the redo of a cut step does not ring twice. */
+  hasEvent(messageId, type) {
+    return this.store.eventsSince(Math.max(0, this.seq - REDO_EVENTS), REDO_EVENTS).some((ev) => ev.message_id === messageId && ev.type === type);
   }
 
   /**
@@ -997,9 +1060,11 @@ export class Service {
   /** Pending messages of a mailbox (I2: inbox = status pending), optionally only the given ids. No state change. */
   pending(q, ids = null, ctx = {}) {
     const mb = this.requireMailbox(q, ctx);
-    const list = this.store.messages((m) => m.status === 'pending' && this.inMailbox(m, mb));
-    const want = Array.isArray(ids) && ids.length ? new Set(ids.map(String)) : null;
-    const out = want ? list.filter((m) => want.has(m.id)) : list;
+    const want = Array.isArray(ids) && ids.length ? [...new Set(ids.map(String))] : null;
+    const mine = (m) => m.status === 'pending' && this.inMailbox(m, mb);
+    // Named ids are read by id (one file each), not by a scan of every message: this is also the confirmation of a
+    // pickup, which follows every receive that brought mail.
+    const out = want ? want.map((id) => this.store.message(id)).filter((m) => m && mine(m)) : this.store.messages(mine);
     out.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
     return out;
   }
@@ -1007,24 +1072,35 @@ export class Service {
   /**
    * Read the bodies of pending messages: the PICKUP (`pending → picked`, `picked_at`, `picked_by_thread`); a reply and a
    * steer need no answer and end `done (read)`. `ids` limits the read to those messages.
+   * `hold` (a client that confirms): the bodies are shown as picked (`pickup: unconfirmed`) and nothing is written; the
+   * client reads the same ids again without `hold` once it has the bodies, and that read is the pickup. A reply or a
+   * steer that was ended by the read itself was lost when the answer did not reach the caller (client timeout on a
+   * stalled service): `done`, in no inbox, body never seen (audit 2026-11-22, M1). The service cannot see that the
+   * caller is gone: the answer to a closed connection still ends as written.
    */
   receive(q, ctx = {}) {
     const list = this.pending(q, q.ids, ctx);
-    return list.map((m) => publicMessage(this.pickUp(m, q.thread || null)));
+    return list.map((m) => this.shown(this.pickUp(m, q.thread || null, { view: !!q.hold }), !!q.hold));
   }
 
-  pickUp(m, thread) {
+  /** A message as `receive` answers it; `held`: shown before its pickup is confirmed. */
+  shown(m, held = false) {
+    return held ? { ...publicMessage(m), pickup: PICKUP_UNCONFIRMED } : publicMessage(m);
+  }
+
+  /** The pickup of a pending message. `view`: the record as the pickup will leave it, on a copy; nothing is written. */
+  pickUp(m, thread, { view = false } = {}) {
     if (m.status !== 'pending') return m;
+    if (view) m = structuredClone(m);
     m.picked_at = nowIso();
     m.picked_by_thread = thread || null;
-    if (m.reply_to || m.level === 'steer') this.apply(m, 'done', 'receive', 'thread', { resolution: 'read' });
-    else {
-      // A picked assist is with its recipient, who does it at a free point (the end of its turns reminds it): its sender
-      // does other work and has no step until the result, so the wait rings once, 15 h after the pickup (operator
-      // 2026-11-21: a ring is for a turn that has a step). A blocker keeps its checks: its sender is blocked.
-      if (m.level === 'assist') this.setWait(m, WAIT_BASE_S.assist, 'no-reply', Date.now(), true);
-      this.apply(m, 'picked', 'receive', 'thread');
-    }
+    const read = !!(m.reply_to || m.level === 'steer');
+    // A picked assist is with its recipient, who does it at a free point (the end of its turns reminds it): its sender
+    // does other work and has no step until the result, so the wait rings once, 15 h after the pickup (operator
+    // 2026-11-21: a ring is for a turn that has a step). A blocker keeps its checks: its sender is blocked.
+    if (!read && m.level === 'assist') this.setWait(m, WAIT_BASE_S.assist, 'no-reply', Date.now(), true);
+    const to = [read ? 'done' : 'picked', 'receive', 'thread', read ? { resolution: 'read' } : {}];
+    if (view) transition(m, ...to); else this.apply(m, ...to);
     return m;
   }
 
@@ -1038,7 +1114,7 @@ export class Service {
     const mb = this.mailbox(q, ctx);
     const forMailbox = this.actsForMailbox(m, mb, sender);
     if (!forMailbox && m.sender !== sender) throw new HttpError(403, `správa ${id} nie je vaša ani vo vašej schránke`);
-    if (forMailbox && m.status === 'pending') this.pickUp(m, (mb && mb.thread) || null);
+    if (forMailbox && m.status === 'pending') return this.shown(this.pickUp(m, (mb && mb.thread) || null, { view: !!q.hold }), !!q.hold);
     return publicMessage(m);
   }
 
@@ -1071,6 +1147,8 @@ export class Service {
     const m = this.store.message(String(id));
     if (!m) throw new HttpError(404, `správa ${id} neexistuje`);
     if (!this.actsForMailbox(m, mb, sender)) throw new HttpError(403, `správa ${id} nie je vo vašej schránke: vybaviť ju smie iba jej príjemca`);
+    // A resolve that stopped between its writes is finished first: then this call is its replay, or a new operation.
+    if (m.resolving) this.finishResolve(m);
     const replay = this.replayOp(m, opId, 'resolve');
     if (replay) return replay;
     if (m.reply_to) throw new HttpError(400, `správa ${id} je odpoveď: odpoveď sa nevybavuje`);
@@ -1112,7 +1190,13 @@ export class Service {
     const firstAnswer = !m.answer_state;
     let reply = null;
     if (hasText) {
-      reply = this.makeReply(sender, m, { state, text, thread_id, thread_machine, wait_for, cancels: target ? target.id : null, mb, at: now });
+      // The intent goes onto the original before the reply is written: the id of the reply and the client_op_id. A
+      // stop after the reply left no trace of the operation, so its repeat wrote a second reply, also a second final
+      // one (audit 2026-11-22, M11). finishResolve reads it: the reply exists → finish, else the intent is dropped.
+      const replyId = newId();
+      m.resolving = { reply_id: replyId, client_op_id: opId, at: now };
+      this.store.saveMessage(m);
+      reply = this.makeReply(sender, m, { id: replyId, state, text, thread_id, thread_machine, wait_for, cancels: target ? target.id : null, mb, at: now });
     }
     if (target) {
       target.cancelled_by = reply.id;
@@ -1135,17 +1219,33 @@ export class Service {
     // the final status took the wait, and a recent row rings nobody. One ring tells it (`no reply <id>`), then it decides
     // (operator 2026-11-21: a ring is for a turn that has a step). An assist stays quiet: its sender does other work.
     if (!reply && to === 'done' && m.level === 'blocker') this.waitDueNow(m, 'unanswered');
-    const result = {
-      id: m.id, status: m.status, resolution: m.resolution, answer_state: m.answer_state, answer_id: m.answer_id,
-      answer_delivered: m.answer_delivered, ...(m.answer_undelivered_reason ? { reason: m.answer_undelivered_reason } : {}),
-    };
-    this.recordOp(m, opId, 'resolve', result);
-    this.store.saveMessage(m);
-    if (isFinal(m.status)) this.closeNotices(m);
+    // The bell and the sender's row before the record of the operation: written after it and cut there, the repeat was
+    // a replay and nobody rang or told the sender (audit 2026-11-22, M12). Cut here, the repeat does the step again
+    // and finds the row (addRecent) or the event (finishResolve, hasEvent).
     if (reply && delivered && (firstAnswer || state === FINAL_REPLY_STATE) && !this.quietReply(reply, m)) this.replyEvent(reply, m);
     if (!reply) this.addRecent(this.senderKey(m), { kind: resolution, id: m.id, level: m.level, line: `${resolution} ${m.id}` });
+    const result = resolveResult(m);
+    this.recordOp(m, opId, 'resolve', result);
+    delete m.resolving;
+    this.store.saveMessage(m);
+    if (isFinal(m.status)) this.closeNotices(m);
     this.log(`resolve ${m.id} → ${m.status}${m.resolution ? `/${m.resolution}` : ''}${reply ? ` reply ${reply.id}${delivered ? '' : ` undelivered (${reply.undelivered_reason})`}` : ''}`);
     return result;
+  }
+
+  /**
+   * Finish a resolve that stopped between its writes (`resolving` on the original). Its reply exists: the original is
+   * completed from it as repair does, and the operation is recorded, so its repeat is a replay. No reply: the intent
+   * is dropped, nothing happened. Returns true when the original was completed.
+   */
+  finishResolve(m) {
+    const { reply_id: replyId, client_op_id: opId } = m.resolving;
+    const reply = replyId ? this.store.message(replyId) : null;
+    const done = reply ? this.completeFromReply(m, reply) : false;
+    delete m.resolving;
+    if (done) this.recordOp(m, opId, 'resolve', resolveResult(m));
+    this.store.saveMessage(m);
+    return done;
   }
 
   /**
@@ -1153,11 +1253,11 @@ export class Service {
    * back. Model 3: the sender's topic is resolveKey() of its key (along moved_to); a sender without a brain (before model 3)
    * gets the reply only through its old record (moved_to, else brain null), never into a guessed brain (`no-return-path`).
    */
-  makeReply(sender, original, { state, text, thread_id, thread_machine, wait_for, cancels, mb, at }) {
+  makeReply(sender, original, { id = newId(), state, text, thread_id, thread_machine, wait_for, cancels, mb, at }) {
     const hasTopic = !!(original.from_project && original.from_topic);
     const back = hasTopic ? this.resolveKey(senderTopicKey(original)) : null;
     const reply = {
-      id: newId(), project: original.from_project || null, topic: original.from_topic || null, persona: null, ref_project: null, ref_topic: null,
+      id, project: original.from_project || null, topic: original.from_topic || null, persona: null, ref_project: null, ref_topic: null,
       to_thread: original.thread_id || null,
       to_brain: back ? back.brain ?? null : original.from_brain ?? null, to_machine: back ? back.machine : original.from_machine ?? null, to_brain_name: back ? back.brain_name || null : null,
       from_brain: original.to_brain ?? null, from_machine: original.to_machine ?? null,
@@ -1193,12 +1293,33 @@ export class Service {
     const wasOwed = m.status === 'picked' || m.status === 'waiting';
     transition(m, 'done', 'withdraw', 'thread', { resolution: 'withdrawn' });
     const result = { id: m.id, status: m.status, resolution: m.resolution };
+    // The recipient's row before the record of the operation (as in resolve): after it, a stop lost the row for good.
+    this.addRecent(this.recipientKey(m), { kind: 'withdrawn', id: m.id, level: m.level, line: `withdrawn ${m.id}` });
     this.recordOp(m, opId, 'withdraw', result);
     this.store.saveMessage(m);
     this.closeNotices(m);
-    this.addRecent(this.recipientKey(m), { kind: 'withdrawn', id: m.id, level: m.level, line: `withdrawn ${m.id}` });
     this.log(`withdrawn ${m.id}${wasOwed ? ' (owed)' : ''}`);
     return result;
+  }
+
+  /**
+   * A write from a client's outbox (`queued_at`) was refused: one recent row for the thread that queued it. Its caller
+   * got `queued: true` long ago and reads no answer; the client moved the item to rejected/ and nobody learned that
+   * the message or the reply never went out (audit 2026-11-22, M2). The row is shown once, as every recent row.
+   */
+  queuedRefused(pathname, body = {}, status, error) {
+    const op = QUEUED_OPS[pathname];
+    if (!op) return null;
+    const m = op === 'send' ? null : this.store.message(String(body.id || ''));
+    const thread = [body.thread_id, body.thread].find((v) => isValidThread(v)) || null;
+    let key = thread;
+    if (!key && op === 'withdraw' && m) key = this.senderKey(m);
+    if (!key && op === 'send' && isValidName(body.from_project) && isValidName(body.from_topic)) key = recentTopicKey(body.from_brain ?? null, body.from_project, body.from_topic);
+    const to = op === 'send' ? ` to ${addressOf(body) || (body.persona ? `@${body.persona}` : body.maintainer ? 'maintainer' : '?')}` : ` ${body.id}`;
+    const why = String(error || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const row = this.addRecent(key, { kind: 'rejected', id: body.id || body.client_op_id || null, level: body.level || (m ? m.level : null), line: `queued ${op}${to} of ${body.queued_at} refused (${status}): ${why}; its text is in the outbox folder rejected/` });
+    this.log(`queued ${op}${to} refused (${status})${row ? `: row for ${key}` : ', no thread to tell'}`);
+    return row;
   }
 
   /** State of one message (metadata, status, history); the body only for its sender and its mailbox (1d). */
@@ -1554,8 +1675,7 @@ export class Service {
       undelivered_at: nowIso(), undelivered_holder: holder ? String(holder) : null,
       undelivered_reason: String(reason || 'cannot receive messages').replace(/\s+/g, ' ').trim().slice(0, 200),
     });
-    this.apply(m, 'undelivered', op, op === 'close' ? 'thread' : 'code');
-    if (!m.reply_to) { this.waitDueNow(m, 'undelivered'); this.store.saveMessage(m); }
+    this.apply(m, 'undelivered', op, op === 'close' ? 'thread' : 'code', { waitNow: 'undelivered' });
     this.log(`undelivered ${m.id} (${op}, holder ${holder || '?'})${m.wait_due_at ? ', sender wait due' : ', no way back (log only)'}`);
     return m;
   }
@@ -1568,17 +1688,8 @@ export class Service {
    */
   repairMoves() {
     const out = [];
-    for (const listed of this.store.topics()) {
-      const rec = this.store.topic(listed); // fresh: an earlier repair in this loop may have closed it
-      if (!rec || rec.state === 'closed' || !rec.moved_from) continue;
-      const old = this.store.topic(rec.moved_from);
-      if (!old || old.state === 'closed') continue;
-      // Only toward the newer record: a return move B→A stopped midway leaves B open with its own moved_from A (older
-      // than the new A); finishing "A→B" too would close both records with moved_to pointing at each other.
-      if (!(String(old.updated_at || '') < String(rec.updated_at || ''))) continue;
-      out.push(...this.moveTopicMail(old, rec));
-      this.log(`repair: move ${whereLabel(old)} → ${whereLabel(rec)} finished`);
-    }
+    // Fresh records: an earlier repair in this loop may have closed one.
+    for (const listed of this.store.topics()) out.push(...(this.finishMove(this.store.topic(listed)) || []));
     const target = new Map();
     for (const m of this.store.messages((x) => !isFinal(x.status) && x.project && x.topic && x.to_machine)) {
       const k = recipientTopicKey(m);
@@ -1593,13 +1704,80 @@ export class Service {
   }
 
   /**
-   * At start: a reply is written before its original (I5). An original whose latest reply is not its recorded answer
-   * is finished from that reply: answer fields, the transition, its notices, the cancelled reply, the reply event.
-   * A move stopped midway is finished before (repairMoves). Returns the ids repaired.
+   * The rest of a move whose source (`moved_from` of the open record `rec`) is not yet closed with `moved_to`: the move
+   * stopped between its writes. Returns the ids moved, or null when there is nothing to finish.
+   */
+  finishMove(rec) {
+    if (!rec || rec.state === 'closed' || !rec.moved_from) return null;
+    const old = this.store.topic(rec.moved_from);
+    if (!old || old.state === 'closed') return null;
+    // Only toward the newer record: a return move B→A stopped midway leaves B open with its own moved_from A (older
+    // than the new A); finishing "A→B" too would close both records with moved_to pointing at each other.
+    if (!(String(old.updated_at || '') < String(rec.updated_at || ''))) return null;
+    const moved = this.moveTopicMail(old, rec);
+    this.log(`move ${whereLabel(old)} → ${whereLabel(rec)} finished after a stop: ${moved.length} message(s)`);
+    return moved;
+  }
+
+  /**
+   * At start: the mail of a topic whose close stopped between its messages (the record is closed first): what is still
+   * `pending` becomes undelivered and what is owed tells its sender, as closeTopicMail does. A message left `pending`
+   * in a closed topic had no holder, so nobody was rung and its sender never heard (audit 2026-11-22). Returns the ids.
+   */
+  repairClosedTopics(all) {
+    const closed = new Map(this.store.topics().filter((t) => t.state === 'closed' && !t.moved_to).map((t) => [keyText(topicKey(t)), t]));
+    const out = [];
+    if (!closed.size) return out;
+    for (const m of all) {
+      if (isFinal(m.status) || !m.project || !m.topic || !m.to_machine) continue;
+      const rec = closed.get(keyText(recipientTopicKey(m)));
+      if (!rec) continue;
+      if (m.status === 'pending' || m.status === 'held') this.undeliver(m, 'close', { reason: `topic ${rec.project}/${rec.topic} closed ${rec.closed_at}` });
+      else if (!m.reply_to && m.wait_reason !== 'recipient-closed') { this.waitDueNow(m, 'recipient-closed'); this.store.saveMessage(m); }
+      else continue;
+      out.push(m.id);
+    }
+    return out;
+  }
+
+  /**
+   * At start: an open notice whose message is final or gone (a stop between the message and its notice, I6) is closed
+   * with the message's decision; an `unregistered-topic` notice of a message that is no longer held was delivered.
+   */
+  repairNotices() {
+    const out = [];
+    for (const n of this.store.notices((x) => x.state === 'open' && x.message_id)) if (this.closeOrphanNotice(n, this.store.message(n.message_id))) out.push(n.id);
+    return out;
+  }
+
+  /** Close a notice that has nothing left to decide (see repairNotices); false when it still has. */
+  closeOrphanNotice(n, m) {
+    let decision = null;
+    if (!m) decision = 'gone';
+    else if (isFinal(m.status)) decision = NOTICE_DECISION[m.status === 'done' ? m.resolution : m.status] || m.status;
+    else if (n.kind === 'unregistered-topic' && m.status !== 'held') decision = 'delivered';
+    if (!decision) return false;
+    Object.assign(n, { state: 'decided', decision, decided_at: nowIso() });
+    this.store.saveNotice(n);
+    this.log(`notice ${n.id} (${n.kind}) closed: message ${n.message_id} ${m ? m.status : 'is gone'}`);
+    return true;
+  }
+
+  /**
+   * At start, before the first request: every step that stopped between its writes is finished. A move (repairMoves),
+   * a send (`delivering`: event, notice, confirmation), a resolve (`resolving`: the reply exists → the original is
+   * completed and the operation recorded), a reply written before its original without that mark (I5: an original whose
+   * latest reply is not its recorded answer is finished from it), a close of a topic, a notice of a final message.
+   * Returns the ids repaired.
    */
   repair() {
     const out = this.repairMoves();
     const all = this.store.messages();
+    for (const m of all) {
+      if (m.delivering) { this.finishSend(m); out.push(m.id); }
+      if (m.resolving && this.finishResolve(m)) out.push(m.id);
+    }
+    out.push(...this.repairClosedTopics(all));
     const byId = new Map(all.map((m) => [m.id, m]));
     const replies = new Map();
     for (const r of all) {
@@ -1611,34 +1789,44 @@ export class Service {
       const o = byId.get(oid);
       if (!o || o.reply_to) continue;
       list.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
-      const last = list[list.length - 1];
-      if (last.cancels) {
-        const target = byId.get(last.cancels);
-        if (target && target.cancelled_by !== last.id) { target.cancelled_by = last.id; target.cancelled_at = last.created_at; this.store.saveMessage(target); }
-      }
-      if (o.answer_id === last.id) continue;
-      if (o.answer_at && o.answer_at >= last.created_at) continue;
-      const final = last.reply_state === FINAL_REPLY_STATE;
-      const delivered = last.status !== 'undelivered';
-      let to = null;
-      if (final && ['pending', 'picked', 'waiting'].includes(o.status)) to = 'done';
-      else if (final && o.status === 'done' && o.resolution === 'reply' && last.cancels === o.answer_id) to = 'same';
-      else if (!final && o.status === 'picked') to = 'waiting';
-      else if (!final && o.status === 'waiting') to = 'same';
-      if (!to) { this.log(`repair: reply ${last.id} of ${o.id} (${o.status}) left as it is`); continue; }
-      const first = !o.answer_state;
-      Object.assign(o, {
-        answer_state: last.reply_state, answer_at: last.created_at, answer_id: last.id, answer_origin: 'reply',
-        answer_delivered: delivered, answer_undelivered_reason: delivered ? null : last.undelivered_reason || null,
-      });
-      if (!final) { clearWaitFields(o); if (delivered) this.setWait(o, WAIT_BASE_S[last.reply_state] || WAIT_BASE_S.code, 'check', Date.parse(last.created_at), true); }
-      if (to === 'same') this.store.saveMessage(o);
-      else this.apply(o, to, 'repair', 'code', { resolution: to === 'done' ? 'reply' : null });
-      if (last.status === 'pending' && (first || final) && !this.quietReply(last, o)) this.replyEvent(last, o);
-      this.log(`repair: ${o.id} → ${o.status}${o.resolution ? `/${o.resolution}` : ''} from reply ${last.id}`);
-      out.push(o.id);
+      if (this.completeFromReply(o, list[list.length - 1])) out.push(o.id);
     }
+    this.repairNotices();
     return out;
+  }
+
+  /**
+   * Complete an original from a reply that was written without it (I5; repair at start and finishResolve): the cancelled
+   * reply, the answer fields, the transition (`repair`), its notices, the reply event when none was written. False when
+   * the reply is already the recorded answer, is older than it, or does not fit the original's status.
+   */
+  completeFromReply(o, last) {
+    if (last.cancels) {
+      const target = this.store.message(last.cancels);
+      if (target && target.cancelled_by !== last.id) { target.cancelled_by = last.id; target.cancelled_at = last.created_at; this.store.saveMessage(target); }
+    }
+    if (o.answer_id === last.id) return false;
+    if (o.answer_at && o.answer_at >= last.created_at) return false;
+    const final = last.reply_state === FINAL_REPLY_STATE;
+    const delivered = last.status !== 'undelivered';
+    let to = null;
+    if (final && ['pending', 'picked', 'waiting'].includes(o.status)) to = 'done';
+    else if (final && o.status === 'done' && o.resolution === 'reply' && last.cancels === o.answer_id) to = 'same';
+    else if (!final && o.status === 'picked') to = 'waiting';
+    else if (!final && o.status === 'waiting') to = 'same';
+    if (!to) { this.log(`repair: reply ${last.id} of ${o.id} (${o.status}) left as it is`); return false; }
+    const first = !o.answer_state;
+    Object.assign(o, {
+      answer_state: last.reply_state, answer_at: last.created_at, answer_id: last.id, answer_origin: 'reply',
+      answer_delivered: delivered, answer_undelivered_reason: delivered ? null : last.undelivered_reason || null,
+    });
+    if (!final) { clearWaitFields(o); if (delivered) this.setWait(o, WAIT_BASE_S[last.reply_state] || WAIT_BASE_S.code, 'check', Date.parse(last.created_at), true); }
+    if (to === 'same') this.store.saveMessage(o);
+    else this.apply(o, to, 'repair', 'code', { resolution: to === 'done' ? 'reply' : null });
+    // The stopped resolve may have written its event already (the bell goes before the record): not a second time.
+    if (last.status === 'pending' && (first || final) && !this.quietReply(last, o) && !this.hasEvent(last.id, 'reply')) this.replyEvent(last, o);
+    this.log(`repair: ${o.id} → ${o.status}${o.resolution ? `/${o.resolution}` : ''} from reply ${last.id}`);
+    return true;
   }
 
   // --- turns (keepalive) ------------------------------------------------------------
@@ -1699,6 +1887,13 @@ export class Service {
       // Closed with an open discussion: the turn ended with a question to the operator (D-0015). The wake module's close
       // of an interrupted turn (keepalive, no flag) keeps the discussion of that turn.
       const keep = disc === undefined && reason === 'keepalive' && prev ? !!prev.discussion : !!disc;
+      // The same close of the same turn again (its answer was lost, so the outbox sent it once more): the record stays.
+      // A new `closed_at` with the same next step read to the wake as "the thread ended again without progress", so
+      // the thread got a false `turn-stalled` notice and no continuation ring (audit 2026-11-22, M13).
+      if (prev && prev.state === 'closed' && present(opened_at) && prev.opened_at === opened_at && (prev.close_reason || null) === (reason || null)
+        && (prev.next || null) === (next ? String(next).slice(0, MAX_NEXT) : null) && (prev.resume_at || null) === resumeAt(resume_at, prev.closed_at) && !!prev.discussion === keep) {
+        return { ok: true, turn: prev, repeated: true };
+      }
       rec = { ...(prev || { thread, machine: normalizeMachine(machine), project, topic, holder_mode, opened_at: null, keepalive: { count: 0, last_at: null } }), state: 'closed', closed_at: now, close_reason: reason || null, waiting_operator: false, waiting_operator_at: null, next: next ? String(next).slice(0, MAX_NEXT) : null, resume_at: resumeAt(resume_at, now), discussion: keep, discussion_at: keep ? (prev && prev.discussion && prev.discussion_at) || now : null };
     }
     this.store.saveTurn(rec);
@@ -1781,11 +1976,19 @@ export class Service {
     const decided = () => { Object.assign(n, { state: 'decided', decision, target, decided_at: nowIso() }); this.store.saveNotice(n); };
     let result = {};
 
+    // In every branch: the message first, then the notice. A notice decided first and cut there left its message as it
+    // was with no notice to decide it again (audit 2026-11-22: a held message stayed held for good).
     if (n.kind === 'unregistered-topic') {
-      if (!msg || msg.status !== 'held') throw new HttpError(409, 'správa už nie je pozdržaná', msg ? { id: msg.id, ...stateOf(msg) } : {});
+      if (!msg || msg.status !== 'held') {
+        // Nothing is left to decide (a stop between the message and its notice): the notice is closed here, it was a
+        // dead end, 409 for every decision. `discard` wanted the message out of the way, and it is.
+        this.closeOrphanNotice(n, msg);
+        if (decision === 'discard') return { notice_id: n.id, decision: n.decision, closed: true };
+        throw new HttpError(409, `správa už nie je pozdržaná (${msg ? msg.status : 'neexistuje'}); oznam je uzavretý`, msg ? { id: msg.id, ...stateOf(msg) } : {});
+      }
       if (decision === 'discard') {
-        decided();
         this.apply(msg, 'discarded', 'decide', 'operator');
+        decided();
         return { notice_id: n.id, decision };
       }
       // Every decision but discard (deliver, redirect) puts the message into a mailbox: one check for all of them.
@@ -1796,8 +1999,8 @@ export class Service {
         const ref = { project: msg.project, topic: msg.topic };
         msg.notice_id = null;
         delete msg.private_owner;
-        decided();
         this.toPersonaMain(msg, owner, ref, null, msg.from_brain ?? null);
+        decided();
         return { notice_id: n.id, decision, delivered_to: { project: personaProject(owner), topic: PERSONA_MAIN_TOPIC } };
       }
       // Model 3: `deliver` resolves the sender's address again (resolveAddress, its own brain first); `redirect` resolves the
@@ -1817,9 +2020,12 @@ export class Service {
       delete msg.address;
       setRecipient(msg, t);
       msg.notice_id = null;
-      decided();
+      // As a send: `delivering` until the event is written (finishSend at the next start when it stops here).
+      msg.delivering = true;
       this.apply(msg, 'pending', 'decide', 'operator');
+      decided();
       this.afterDelivery(msg);
+      this.endSend(msg, null, null);
       result = { delivered_to: dest, resolved: whereLabel(t) };
     } else if (n.kind === 'legacy-topic' && decision === 'move') {
       // The operator moves the mail of the record from before model 3 into the brain's new record.
@@ -1832,8 +2038,8 @@ export class Service {
       result = { moved: this.moveTopicMail(old, neu), resolved: whereLabel(neu) };
       decided();
     } else if (n.kind === 'blocker' || n.kind === 'unregistered-persona' || n.kind === 'unpicked') {
-      decided();
       if (decision === 'discard' && msg && msg.status === 'pending') this.apply(msg, 'discarded', 'decide', 'operator');
+      decided();
       return { notice_id: n.id, decision };
     } else {
       decided();
@@ -1938,6 +2144,14 @@ function brainNameOf(v) {
   if (!present(v)) return null;
   const s = String(v).replace(/[\x00-\x1f]/g, '').trim().slice(0, 128);
   return s || null;
+}
+
+/** The confirmation of a resolve (HTTP table in docs/MODEL.md), from the stored original. */
+function resolveResult(m) {
+  return {
+    id: m.id, status: m.status, resolution: m.resolution, answer_state: m.answer_state, answer_id: m.answer_id,
+    answer_delivered: m.answer_delivered, ...(m.answer_undelivered_reason ? { reason: m.answer_undelivered_reason } : {}),
+  };
 }
 
 function clearWaitFields(m) {

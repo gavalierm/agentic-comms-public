@@ -1,3 +1,4 @@
+// keep: core
 // Self-restart after deployment (0.2.2).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

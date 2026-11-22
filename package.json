@@ -1,6 +1,6 @@
 {
   "name": "agentic-comms",
-  "version": "2.0.36",
+  "version": "2.0.37",
   "private": true,
   "type": "module",
   "description": "Mail (comms) and wake-up module for agentic topics. No runtime dependencies.",
@@ -10,6 +10,10 @@
   "bin": {
     "comms": "bin/comms.mjs",
     "wake": "bin/wake.mjs"
+  },
+  "testBudget": {
+    "keepLines": 5500,
+    "tempLines": 600
   },
   "scripts": {
     "test": "node scripts/test-slot.mjs -- node --test \"tests/**/*.test.mjs\""

@@ -1,3 +1,4 @@
+// keep: core
 // Maintainer address (operator 2026-11-16): `send --maintainer` goes to the T3 thread of instance.json maintainer.thread,
 // read at every send; without it 404 (the sender files an issue); an archived thread bounces like any other (undelivered).
 import { test } from 'node:test';

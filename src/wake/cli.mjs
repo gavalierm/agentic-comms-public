@@ -24,6 +24,7 @@ Voľby budenia:           --adapter t3|none (predvolené t3) | --command "<prík
                          --limit-per-hour <n> (6) | --stop-on-repeat <n> (2) | --max-event-age-ms <ms> (3600000)
                          --wait-ms <ms> (25000) | --reconnect-ms <ms> (1000) | --state-dir <cesta>
                          --machine <stroj> (predvolené názov tohto stroja): budia sa iba držitelia na tomto stroji
+                         --with-parent: skončí, keď skončí proces, ktorý ho spustil (používa serve --wake)
 Keepalive (vypnutý, kým nie je zadaný príkaz štartu T3):
                          --keepalive-since-command "<príkaz>": vypíše čas štartu servera T3 (ISO, epoch, formát systemctl)
                          --keepalive-interval-ms <ms> (60000) | --status-command "<príkaz>" (predvolené "t3 thread show --json")
@@ -43,7 +44,7 @@ Budiaca správa je vždy „${WAKE_TEMPLATE} <project>/<topic>“, nikdy telo sp
 const FLAGS_WITH_VALUE = new Set(['instance', 'data-dir', 'config', 'url', 'key', 'instance-id', 'timeout', 'client-dir',
   'machine', 'adapter', 'command', 'limit-per-hour', 'stop-on-repeat', 'max-event-age-ms', 'wait-ms', 'reconnect-ms', 'state-dir',
   'status-command', 'keepalive-since-command', 'keepalive-interval-ms']);
-const BOOL_FLAGS = new Set(['no-start', 'help', 'no-self-restart', 'print', 'remove']);
+const BOOL_FLAGS = new Set(['no-start', 'help', 'no-self-restart', 'print', 'remove', 'with-parent']);
 
 export function parseArgs(argv) {
   const out = { _: [] };
@@ -101,6 +102,12 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
         process.on('SIGINT', () => stop('SIGINT'));
         process.on('SIGTERM', () => stop('SIGTERM'));
         if (signal) signal.addEventListener('abort', () => ac.abort(), { once: true });
+        // --with-parent (serve --wake): stdin is a pipe that the parent holds. Its end says the parent is gone, also when
+        // the parent was killed and sent no signal. An event, not a poll; unref: the pipe does not keep this process.
+        if (args.withParent) {
+          process.stdin.on('error', () => {}).on('end', () => stop('rodič skončil')).resume();
+          process.stdin.unref?.();
+        }
         log(`stroj ${cfg.machine}, adaptér ${waker.adapter ? `${waker.adapter.name} (${waker.adapter.command.join(' ')})` : 'žiadny (nič sa nebudí)'}, limit ${cfg.limitPerHour}/h, stop pri ${cfg.stopOnRepeat} rovnakých, stav ${cfg.stateFile}`);
         log(`pošta: ${cfg.comms.url || cfg.comms.socket}`);
         log(cfg.keepaliveSinceCommand ? `keepalive: každých ${cfg.keepaliveIntervalMs} ms, štart T3 z „${cfg.keepaliveSinceCommand}“` : 'keepalive vypnutý (bez keepalive.since_command)');
@@ -113,7 +120,8 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
         const watch = cfg.selfRestart ? watchInstall({ files: cfg.wakeFile ? [cfg.wakeFile] : [], log, onChange: () => { restart = true; ac.abort(); } }) : null;
         log(watch ? `samoreštart: revízia ${watch.revision ?? 'bez .git'}${cfg.wakeFile ? `, sleduje ${cfg.wakeFile}` : ''}` : 'samoreštart vypnutý');
         // One wake per instance (comms-public#1): a second `run` waits until the first one ends.
-        const lock = await acquireWakeLock(cfg.stateDir, { log, signal: ac.signal, ...(Number(process.env.WAKE_LOCK_POLL_MS) > 0 ? { pollMs: Number(process.env.WAKE_LOCK_POLL_MS) } : {}) });
+        const ms = (name) => (Number(process.env[name]) > 0 ? Number(process.env[name]) : undefined);
+        const lock = await acquireWakeLock(cfg.stateDir, { log, signal: ac.signal, pollMs: ms('WAKE_LOCK_POLL_MS'), heartbeatMs: ms('WAKE_LOCK_HEARTBEAT_MS'), onLost: () => ac.abort() });
         const stats = lock ? await waker.run({ signal: ac.signal }) : { lock: 'neprevzatý' };
         lock?.release();
         watch?.stop();

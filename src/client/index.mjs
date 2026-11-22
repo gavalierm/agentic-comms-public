@@ -11,9 +11,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dataDir as resolveDataDir, instanceName, socketPath, clientDir } from '../common/paths.mjs';
-import { readJson, writeJson, listJsonFiles, nowIso, newId, normalizeMachine, sleep } from '../common/util.mjs';
+import { readJson, readRecord, writeJson, listJsonFiles, nowIso, newId, normalizeMachine, sleep, PICKUP_UNCONFIRMED } from '../common/util.mjs';
 import { acquireTokenLock } from '../common/lock.mjs';
 
 export const DEFAULT_TIMEOUT = 2000;
@@ -208,9 +209,17 @@ export class Client {
    * another caller that still runs when the wait ends (the write must not overtake the queued ones); another model, a
    * rejection or an instance mismatch throw and nothing is queued.
    */
-  async write(pathname, body) {
+  async write(pathname, body, { queue = true } = {}) {
     const item = { ...body, client_op_id: body.client_op_id || newId() };
-    const queued = (message) => ({ queued: true, client_op_id: item.client_op_id, outbox_file: this.queue(pathname, item), message });
+    // `queue: false` (send --no-queue): nothing is kept, the caller hears "unavailable" and delivers another way.
+    const queued = (message) => {
+      if (!queue) throw new CommsError('UNAVAILABLE', `${message} (not queued)`);
+      return { queued: true, client_op_id: item.client_op_id, outbox_file: this.queue(pathname, item), message };
+    };
+    // The service refuses the write when it reaches it after this client gave up (a stalled service that goes on after
+    // the timeout): without it the write the caller already replaced another way arrived as well. The service's and
+    // this machine's clocks must agree (one machine for the local socket).
+    if (!queue) item.not_after = new Date(Date.now() + this.cfg.timeout).toISOString();
     try {
       await this.ensureRunning();
       if (listJsonFiles(this.cfg.outbox).length && (await this.flushOutbox()).busy) return queued(FLUSH_BUSY_TEXT);
@@ -221,9 +230,12 @@ export class Client {
     }
   }
 
-  /** New message (never a reply: a reply is `resolve`); queued on outage. */
-  send(body) {
-    return this.write('/send', this.withThread(body));
+  /**
+   * New message (never a reply: a reply is `resolve`); queued on outage. `queue: false`: never queued, an outage throws
+   * UNAVAILABLE (the caller reports the same thing another way, and a later flush would deliver it a second time).
+   */
+  send(body, opts = {}) {
+    return this.write('/send', this.withThread(body), opts);
   }
 
   /**
@@ -246,7 +258,34 @@ export class Client {
     return { ...body, thread_id, thread_machine: body.thread_machine || (thread_id ? this.cfg.machine || null : null) };
   }
 
-  receive(q) { return this.call('GET', '/receive', { query: q }); }
+  /**
+   * Read the mail of a mailbox (the pickup), or one message by `id`. Two requests: the bodies first (`hold`: the service
+   * writes nothing), then, when they are here, the same ids again as the pickup (confirmReceive). One request that read
+   * and picked up lost a reply or a steer when its answer did not arrive (timeout on a stalled service): the service had
+   * ended it (`done`), it was in no inbox, and the body was never seen (audit 2026-11-22, M1). Now a lost answer leaves
+   * the mail pending. `confirm: false`: the caller confirms itself (the CLI, after it has printed the bodies).
+   * An older service ignores `hold` and picks up at once (no `pickup` field): no second request.
+   */
+  async receive(q, { confirm = true } = {}) {
+    const res = await this.call('GET', '/receive', { query: { ...q, hold: '1' } });
+    return confirm ? this.confirmReceive(q, res) : res;
+  }
+
+  /**
+   * Confirm the pickup of the messages a `receive` showed unconfirmed. Never throws: the caller has the bodies; a
+   * confirmation that fails leaves the mail pending (`pickup: unconfirmed` stays on it), and the next receive brings
+   * it again. A body read twice is the safe side.
+   */
+  async confirmReceive(q, res) {
+    const open = (res.messages || []).filter((m) => m.pickup === PICKUP_UNCONFIRMED);
+    if (!open.length) return res;
+    const { id: _one, ids: _all, ...box } = q;
+    try {
+      await this.request('GET', '/receive', { query: { ...box, ids: open.map((m) => m.id).join(',') } });
+      for (const m of open) delete m.pickup;
+    } catch { /* stays pending on the service */ }
+    return res;
+  }
   notices(all = false) { return this.call('GET', '/notices', { query: { all: all ? '1' : null } }); }
   decide(body) { return this.call('POST', '/decide', { body }); }
   /**
@@ -309,8 +348,26 @@ export class Client {
   queue(pathname, body) {
     // The name sorts by time (newId starts with it), so a flush keeps the order of the writes.
     const file = path.join(this.cfg.outbox, `${newId()}.json`);
-    writeJson(file, { path: pathname, body: OUTBOX_OPS.includes(pathname) ? this.withBrain(pathname, body) : body, queued_at: nowIso() });
+    // The only copy of the write: on the disk before it is named (durable), so a power cut leaves no empty item.
+    // `key_id` names the key that queued it: only that key sends it (ownItems).
+    writeJson(file, { path: pathname, body: OUTBOX_OPS.includes(pathname) ? this.withBrain(pathname, body) : body, queued_at: nowIso(), key_id: this.keyId() }, 0o600, { durable: true });
     return file;
+  }
+
+  /** Fingerprint of this client's key (never the key): the owner of an outbox item; null without a key. */
+  keyId() {
+    return this.cfg.key ? createHash('sha256').update(String(this.cfg.key), 'utf8').digest('hex').slice(0, 12) : null;
+  }
+
+  /**
+   * The queued items this client may send: its own (`key_id` of its key) and those without an owner (queued by an older
+   * client). An outbox directory is shared by every caller without its own (the wake and a session without a brain use
+   * <data dir>/client/outbox): the flush of another key sent an item as its own message, so its real sender could not
+   * read or withdraw it (audit 2026-11-22, M18). An item of another key waits for its owner's next call.
+   */
+  ownItems() {
+    const me = this.keyId();
+    return this.outboxItems().filter(({ item }) => !item.key_id || item.key_id === me);
   }
 
   /**
@@ -329,13 +386,16 @@ export class Client {
     };
   }
 
-  /** Queued items in order: [{ file, item }] (an unreadable file is removed). */
+  /**
+   * Queued items in order: [{ file, item }]. A file that is not JSON (zero length after a power cut) is moved aside
+   * (readRecord): it made every write, flush and obligations call of the client fail for good.
+   */
   outboxItems() {
     const out = [];
     for (const f of listJsonFiles(this.cfg.outbox)) {
       const full = path.join(this.cfg.outbox, f);
-      const item = readJson(full, null);
-      if (!item) { try { fs.unlinkSync(full); } catch { /* gone */ } continue; }
+      const item = readRecord(full, null);
+      if (!item) { try { fs.unlinkSync(full); } catch { /* gone, or moved aside as unreadable */ } continue; }
       out.push({ file: f, item });
     }
     return out;
@@ -353,7 +413,8 @@ export class Client {
   /**
    * Send the queued items in order (3c). The model is checked first (ensureRunning): another model leaves every item
    * where it is. Per item: 2xx → done; 409 with a final status → dropped with the line `already <resolution>`; another
-   * 4xx → `rejected/` with a line; outage, 426 or 5xx → stop, the rest stays. Returns
+   * 4xx → `rejected/` with a line (the service also writes a row for the thread that queued it); outage, 401 (this
+   * client's key is refused), 426 or 5xx → stop, the rest stays. Only this key's items are sent (ownItems). Returns
    * `{ sent, dropped, rejected, remaining, lines }`; an outage or another model throws after recording what was sent.
    * One flush of an outbox at a time (flush lock, across processes and inside one): a second flush waits at most
    * cfg.timeout, then reads the outbox again. Still locked then: nothing is sent, the answer has `busy: true` and
@@ -374,7 +435,7 @@ export class Client {
   async flushLocked(lock, out) {
     // The outbox is read under the lock, and again after each pass: an item queued while this flush ran (a caller whose
     // wait ended) goes with it, not with a later call. Every pass removes its items or throws, so the loop ends.
-    for (let items = this.outboxItems(); items.length; items = this.outboxItems()) {
+    for (let items = this.ownItems(); items.length; items = this.ownItems()) {
       for (let i = 0; i < items.length; i++) {
         const { file: f, item } = items[i];
         const full = path.join(this.cfg.outbox, f);
@@ -389,7 +450,9 @@ export class Client {
           continue;
         }
         try {
-          const res = await this.request('POST', item.path, { body: item.body });
+          // `queued_at` tells the service that the write comes from an outbox: a refusal is then also written as a row
+          // for the thread that queued it (its caller is long gone and reads no answer, M2).
+          const res = await this.request('POST', item.path, { body: OUTBOX_OPS.includes(item.path) ? { ...item.body, queued_at: item.queued_at || null } : item.body });
           // Tolerant removes (force): a file that is already gone was finished by another flush.
           fs.rmSync(full, { force: true });
           out.sent.push({ file: f, path: item.path, id: res.id ?? null, ...(res.replayed ? { replayed: true } : {}) });
@@ -402,7 +465,9 @@ export class Client {
             out.lines.push(line);
             continue;
           }
-          if (e.code === 'REJECTED' && e.status >= 400 && e.status < 500) {
+          // 401 refuses this client's key, not the item: the flush stops and the items stay, as in an outage (one call
+          // with a wrong or rotated key moved every queued write to rejected/, audit 2026-11-22).
+          if (e.code === 'REJECTED' && e.status >= 400 && e.status < 500 && e.status !== 401) {
             if (!this.moveRejected(f, e.message, e.status, e.data || null)) continue;
             out.rejected.push({ file: f, path: item.path, status: e.status, error: e.message });
             out.lines.push(`rejected ${item.path} ${item.body.id || ''} (${e.status}): ${e.message}`.replace(/\s+/g, ' '));
@@ -430,7 +495,7 @@ export class Client {
    */
   async obligations(q = {}, now = Date.now()) {
     const key = [...['thread', 'topics', 'project', 'persona'].map((k) => q[k] || ''), q.brain || this.cfg.brain || '', q.machine || this.cfg.machine || ''].join('|');
-    const cache = readJson(this.obligationsCacheFile(), {});
+    const cache = readRecord(this.obligationsCacheFile(), {});
     try {
       await this.ensureRunning();
       let flush = null;
@@ -469,7 +534,7 @@ export class Client {
    */
   async count(q, now = Date.now()) {
     const key = `${q.brain || this.cfg.brain || ''}/${q.machine || this.cfg.machine || ''}/${q.project || ''}/${q.topic || ''}/${q.thread || ''}/${q.persona || ''}`;
-    const cache = readJson(this.cacheFile(), {});
+    const cache = readRecord(this.cacheFile(), {});
     const entry = cache[key] || {};
     if (entry.failed_at && now - entry.failed_at < COUNT_TTL) {
       return { total: entry.total ?? null, blocker: entry.blocker ?? null, ids: entry.ids || [], cached: true, unavailable: true, first_report: false };

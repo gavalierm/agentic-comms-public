@@ -585,6 +585,11 @@ test('I11: the same project/topic in two brains without brain is 409 ambiguous; 
     // Without brain and one open topic in another brain: delivered there, the answer says where.
     const other = await as(inst, 'b3').send({ ...msg, topic: 'only-b1' });
     assert.deepEqual([other.status, other.resolved, readMsg(inst, other.id).to_brain], ['pending', 'First@m1', 'b1']);
+    // A wrong name of the brain (the folder of a clone) is no new topic: 409 with the address, nothing written, no notice.
+    const count = fs.readdirSync(path.join(inst.dir, 'messages')).length;
+    const wrong = await as(inst, 'b3').call('POST', '/send', { ...msg, topic: 'only-b1', brain: 'first-clone' });
+    assert.deepEqual([wrong.status, wrong.json.open_in, /b1:.*only-b1/.test(wrong.json.error || wrong.json.message || '')], [409, ['First (b1)@m1'], true]);
+    assert.equal(fs.readdirSync(path.join(inst.dir, 'messages')).length, count, 'nothing written');
   } finally { await stop(); cleanup(inst.dir); }
 });
 

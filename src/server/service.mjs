@@ -796,6 +796,13 @@ export class Service {
       if (!t && topic === PERSONA_MAIN_TOPIC && isValidName(project) && this.store.topics().some((x) => x.project === personaProject(project) && x.topic === PERSONA_MAIN_TOPIC)) {
         return this.toPersonaMain(msg, project, {}, opId, fromBrain);
       }
+      // A named brain without this topic, and the topic is open in another brain: the name of the brain is wrong (a local
+      // clone has another name than the brain itself). 409 with the right address, nothing written: a held message waited
+      // for the operator and the answer never reached the topic (2026-12-07). Public topics only (no oracle, P-041).
+      if (!t && addr.brain) {
+        const open = this.store.topics().filter((x) => x.project === project && x.topic === topic && x.state !== 'closed' && x.visibility !== 'private');
+        if (open.length) throw wrongBrainError(addr.brain, project, topic, open);
+      }
       if (!t || (t.visibility === 'private' && sender !== t.persona)) {
         // Unregistered topic, or a private topic addressed by someone else than its owner: the same answer as for an
         // unknown topic (no oracle), held + notice, never create the topic (P-045). Model 3: to_brain is the brain asked
@@ -2126,6 +2133,13 @@ function byUpdatedDesc(a, b) {
 function ambiguousError(project, topic, recs) {
   const list = recs.map((t) => `${t.brain_name || t.brain || '-'} (${t.brain ?? '-'})@${t.machine || '?'}`);
   return new HttpError(409, `adresa ${project}/${topic} je nejednoznačná: téma je otvorená vo viacerých brainoch (${list.join(', ')}); zadaj brain: <brain>[@<stroj>]:${project}/${topic}`, { ambiguous: list, project, topic });
+}
+
+/** 409 of a send to a brain that has no such topic while other brains have it open: the list and the address by brain id. */
+function wrongBrainError(brain, project, topic, recs) {
+  const list = recs.map((t) => `${t.brain_name || t.brain || '-'} (${t.brain ?? '-'})@${t.machine || '?'}`);
+  const exact = recs.filter((t) => t.brain).map((t) => `${t.brain}:${project}/${topic}`);
+  return new HttpError(409, `brain ${brain} nemá otvorenú tému ${project}/${topic}; téma je otvorená v: ${list.join(', ')}; pošli znova s adresou ${exact.join(' alebo ') || `${project}/${topic}`}`, { wrong_brain: brain, open_in: list, project, topic });
 }
 
 /** Brain of a request: the body or query value, else X-Comms-Brain; null when none (a sender without a brain). */

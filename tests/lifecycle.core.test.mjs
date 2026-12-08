@@ -590,6 +590,11 @@ test('I11: the same project/topic in two brains without brain is 409 ambiguous; 
     const wrong = await as(inst, 'b3').call('POST', '/send', { ...msg, topic: 'only-b1', brain: 'first-clone' });
     assert.deepEqual([wrong.status, wrong.json.open_in, /b1:.*only-b1/.test(wrong.json.error || wrong.json.message || '')], [409, ['First (b1)@m1'], true]);
     assert.equal(fs.readdirSync(path.join(inst.dir, 'messages')).length, count, 'nothing written');
+    // A wrong project (the topic records another project than its brain): 409 with the right address, nothing held
+    // (report 2026-12-08: such a message waited for the operator as "topic not registered").
+    const proj = await as(inst, 'b3').call('POST', '/send', { ...msg, project: 'other-project', topic: 'only-b1' });
+    assert.deepEqual([proj.status, proj.json.wrong_project, proj.json.project, proj.json.open_in], [409, 'other-project', P, ['First (b1)@m1']]);
+    assert.equal(fs.readdirSync(path.join(inst.dir, 'messages')).length, count, 'nothing written');
   } finally { await stop(); cleanup(inst.dir); }
 });
 

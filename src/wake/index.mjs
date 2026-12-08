@@ -46,7 +46,7 @@ import { readJson, readRecord, writeJson, nowIso, normalizeMachine, parseTimesta
 import { resolveConfig, Client } from '../client/index.mjs';
 import { Store } from '../server/store.mjs';
 import { selfRestartEnabled } from '../common/selfrestart.mjs';
-import { createT3Adapter, DEFAULT_T3_COMMAND, DEFAULT_T3_STATUS_COMMAND } from '../adapters/t3/index.mjs';
+import { createT3Adapter, DEFAULT_T3_COMMAND, DEFAULT_T3_STATUS_COMMAND, RING_RECHECK_MS } from '../adapters/t3/index.mjs';
 
 /** Fixed template; the workflow hook recognises this prefix (policy `wake_template`, P-047). */
 export const WAKE_TEMPLATE = 'you have mail in topic';
@@ -1331,9 +1331,9 @@ export function resolveWakeConfig(opts = {}, env = process.env) {
 }
 
 /** Adapter by name; `none` logs only (nothing is woken). */
-export function createAdapter(cfg) {
+export function createAdapter(cfg, log = () => {}) {
   switch (cfg.adapter) {
-    case 't3': return createT3Adapter({ command: cfg.command, statusCommand: cfg.statusCommand });
+    case 't3': return createT3Adapter({ command: cfg.command, statusCommand: cfg.statusCommand, recheckMs: RING_RECHECK_MS, log });
     case 'none': case '': case null: case undefined: return null;
     default: throw new Error(`neznámy adaptér budenia „${cfg.adapter}“ (pilot má iba t3)`);
   }
@@ -1360,7 +1360,7 @@ export function createWaker(cfg, { log = () => {}, now } = {}) {
   // model 3 has none, and no header may fill it in).
   const comms = { ...cfg.comms, brain: null, brainName: null };
   const client = new Client(comms);
-  const adapter = createAdapter(cfg);
+  const adapter = createAdapter(cfg, log);
   const keepaliveSince = cfg.keepaliveSinceCommand ? () => readSince(cfg.keepaliveSinceCommand) : null;
   return new Waker({
     client, adapter, stateFile: cfg.stateFile, log, now,

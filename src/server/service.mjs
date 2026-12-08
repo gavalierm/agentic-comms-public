@@ -803,6 +803,18 @@ export class Service {
         const open = this.store.topics().filter((x) => x.project === project && x.topic === topic && x.state !== 'closed' && x.visibility !== 'private');
         if (open.length) throw wrongBrainError(addr.brain, project, topic, open);
       }
+      // No such topic in this project, and a topic of this name is open in one other project (the named brain, else the
+      // sender's brain first, else the whole mail): the project is wrong. A topic that records its project is registered
+      // under that project, not under the project of its brain (D-0035). 409 with the right address, nothing written:
+      // the held message waited for the operator (report 2026-12-08, eveks-tema-2027 sent to mikro-projekty). Public
+      // topics only (no oracle, P-041); several projects with the name stay a question for the operator (held).
+      if (!t && topic !== PERSONA_MAIN_TOPIC) {
+        const same = this.store.topics().filter((x) => x.topic === topic && x.project !== project && x.state !== 'closed' && x.visibility !== 'private'
+          && (!addr.brain || x.brain === addr.brain || x.brain_name === addr.brain));
+        const own = fromBrain != null ? same.filter((x) => x.brain === fromBrain) : [];
+        const found = own.length ? own : same;
+        if (new Set(found.map((x) => x.project)).size === 1) throw wrongProjectError(project, topic, found);
+      }
       if (!t || (t.visibility === 'private' && sender !== t.persona)) {
         // Unregistered topic, or a private topic addressed by someone else than its owner: the same answer as for an
         // unknown topic (no oracle), held + notice, never create the topic (P-045). Model 3: to_brain is the brain asked
@@ -2131,15 +2143,33 @@ function byUpdatedDesc(a, b) {
 
 /** 409 for an address that names a topic of more than one brain (nothing is written). */
 function ambiguousError(project, topic, recs) {
-  const list = recs.map((t) => `${t.brain_name || t.brain || '-'} (${t.brain ?? '-'})@${t.machine || '?'}`);
+  const list = placeList(recs);
   return new HttpError(409, `adresa ${project}/${topic} je nejednoznačná: téma je otvorená vo viacerých brainoch (${list.join(', ')}); zadaj brain: <brain>[@<stroj>]:${project}/${topic}`, { ambiguous: list, project, topic });
 }
 
 /** 409 of a send to a brain that has no such topic while other brains have it open: the list and the address by brain id. */
 function wrongBrainError(brain, project, topic, recs) {
-  const list = recs.map((t) => `${t.brain_name || t.brain || '-'} (${t.brain ?? '-'})@${t.machine || '?'}`);
-  const exact = recs.filter((t) => t.brain).map((t) => `${t.brain}:${project}/${topic}`);
-  return new HttpError(409, `brain ${brain} nemá otvorenú tému ${project}/${topic}; téma je otvorená v: ${list.join(', ')}; pošli znova s adresou ${exact.join(' alebo ') || `${project}/${topic}`}`, { wrong_brain: brain, open_in: list, project, topic });
+  const list = placeList(recs);
+  return new HttpError(409, `brain ${brain} nemá otvorenú tému ${project}/${topic}; téma je otvorená v: ${list.join(', ')}; pošli znova s adresou ${exactAddresses(recs, project, topic)}`, { wrong_brain: brain, open_in: list, project, topic });
+}
+
+/**
+ * 409 of a send to a project that has no such topic while one other project has it open: the list and the address.
+ * `project` of the details is the right one (the client builds the address from it), `wrong_project` the one asked.
+ */
+function wrongProjectError(project, topic, recs) {
+  const list = placeList(recs), right = recs[0].project;
+  return new HttpError(409, `projekt ${project} nemá tému ${topic}; téma je otvorená ako ${right}/${topic} v: ${list.join(', ')}; pošli znova s adresou ${exactAddresses(recs, right, topic)}`, { wrong_project: project, open_in: list, project: right, topic });
+}
+
+/** The places of topic records in a 409 of an address: `<brain_name> (<brain>)@<machine>` each (the client reads this form). */
+function placeList(recs) {
+  return recs.map((t) => `${t.brain_name || t.brain || '-'} (${t.brain ?? '-'})@${t.machine || '?'}`);
+}
+
+/** The addresses by brain id of the records, for the text of a 409; the bare address when no record has a brain. */
+function exactAddresses(recs, project, topic) {
+  return [...new Set(recs.filter((t) => t.brain).map((t) => `${t.brain}:${project}/${topic}`))].join(' alebo ') || `${project}/${topic}`;
 }
 
 /** Brain of a request: the body or query value, else X-Comms-Brain; null when none (a sender without a brain). */

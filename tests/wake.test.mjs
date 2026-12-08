@@ -352,6 +352,22 @@ test('adapter t3 runs the configured command with <threadId> <text>; failure is 
   assert.equal((await missing.ring('thr-1', 'x')).ok, false);
   assert.deepEqual(parseCommand('t3 thread send --base-dir "/x y"'), ['t3', 'thread', 'send', '--base-dir', '/x y']);
   assert.deepEqual(createT3Adapter().command, ['t3', 'thread', 'send']);
+
+  // A ring the CLI took and the provider failed (run failed, nothing active) is rung once more; a completed run is not
+  // (report 2026-12-08: an alarm lost this way).
+  const rung = async (status) => {
+    const log = path.join(dir, `recheck-${status}.log`);
+    const lines = [];
+    const cmd = [process.execPath, FAKE_T3];
+    const b = createT3Adapter({ command: cmd, statusCommand: [...cmd, 'show'], recheckMs: 20, log: (l) => lines.push(l), env: { ...process.env, FAKE_T3_LOG: log, FAKE_T3_STDOUT: JSON.stringify({ thread: { status, activeRunId: null } }) } });
+    await b.ring('thr-2', 'alarm');
+    await waitFor(() => fs.readFileSync(log, 'utf8').includes('show'));
+    if (status === 'failed') await waitFor(() => lines.length === 1);
+    else await new Promise((r) => setTimeout(r, 80));
+    return fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)[0]);
+  };
+  assert.deepEqual(await rung('failed'), ['thr-2', 'show', 'thr-2']);
+  assert.deepEqual(await rung('completed'), ['thr-2', 'show']);
 });
 
 // Windows fixes reported from another machine (comms-public #1, #2): the T3 CLI is a .cmd outside PATH, and a restart of

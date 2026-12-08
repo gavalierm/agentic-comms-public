@@ -12,6 +12,14 @@ import path from 'node:path';
 export const DEFAULT_T3_COMMAND = ['t3', 'thread', 'send'];
 export const DEFAULT_T3_STATUS_COMMAND = ['t3', 'thread', 'show', '--json'];
 const DEFAULT_TIMEOUT = 20_000;
+/**
+ * The delay of the one check after a ring the CLI took. T3 answers a send with exit 0 and starts a run; the provider can
+ * fail that run at once ("could not find this conversation to resume", 1.5 to 2 s) and nobody learns it: the ring is
+ * lost, and the next message to the thread starts a fresh session and runs (report 2026-12-08: an auto-close alarm and
+ * four more rings since mid-November). 6 s is past such a failure and adds nothing to the ring itself. The same rule
+ * for the ring of auto-close is in agentic-flow scripts/auto-close.mjs (another repo, no shared import).
+ */
+export const RING_RECHECK_MS = 6_000;
 
 /** Split a command string into argv (quotes supported) or pass an array through. */
 export function parseCommand(command) {
@@ -69,17 +77,35 @@ export function runCommand(argv, { timeout = DEFAULT_TIMEOUT, env = process.env,
   });
 }
 
-export function createT3Adapter({ command = DEFAULT_T3_COMMAND, statusCommand = DEFAULT_T3_STATUS_COMMAND, timeout = DEFAULT_TIMEOUT, env = process.env } = {}) {
+/**
+ * `recheckMs` > 0 (the wake module: RING_RECHECK_MS): a ring the CLI took is checked once after that time, and a thread
+ * whose run failed with no run active gets the same ring once more (`log` gets one line). The check does not hold the
+ * ring or the process (a timer without a reference). 0: no check (a test, a caller that checks itself).
+ */
+export function createT3Adapter({ command = DEFAULT_T3_COMMAND, statusCommand = DEFAULT_T3_STATUS_COMMAND, timeout = DEFAULT_TIMEOUT, env = process.env, recheckMs = 0, log = () => {} } = {}) {
   const argv = parseCommand(command);
   if (!argv.length) throw new Error('adaptér t3: prázdny príkaz');
   const statusArgv = parseCommand(statusCommand);
-  return {
+  const send = (threadId, text) => runCommand([...argv, String(threadId), String(text)], { timeout, env });
+  const adapter = {
     name: 't3',
     command: argv,
     statusCommand: statusArgv,
     /** Resolves { ok, code, stdout, stderr }; never throws. */
     ring(threadId, text) {
-      return runCommand([...argv, String(threadId), String(text)], { timeout, env });
+      const sent = send(threadId, text);
+      if (recheckMs > 0) {
+        sent.then((r) => {
+          if (!r.ok) return;
+          setTimeout(async () => {
+            const st = await adapter.status(threadId);
+            if (!st.ok || st.running || st.status !== 'failed') return;
+            const again = await send(threadId, text);
+            log(`ring of ${threadId} failed at the provider (run failed); rung once more: ${again.ok ? 'ok' : `failed (${again.stderr || `code ${again.code}`})`}`);
+          }, recheckMs).unref?.();
+        });
+      }
+      return sent;
     },
     /**
      * Whether the thread runs a turn now. T3 does not mark a run cut by a restart
@@ -100,4 +126,5 @@ export function createT3Adapter({ command = DEFAULT_T3_COMMAND, statusCommand = 
       return { ok: true, running: run !== null, status: th.status ?? null, archived: th.archived === true, run };
     },
   };
+  return adapter;
 }

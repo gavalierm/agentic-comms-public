@@ -48,6 +48,8 @@ Správy (vyžadujú kľúč: --key, COMMS_KEY alebo "key" v --config; model poš
                                                   predvolené ttl: blocker a steer 5m, assist 30m (instance.json ttl.<úroveň>)
                                                   --supersede-key <kľúč>: nová správa s rovnakým kľúčom od toho istého odosielateľa na tú istú adresu nahradí ešte neprevzatú
                                                   (blocker s kľúčom vytvorí oznam až po neprevzatí v lehote)
+                                                  --stamp <json>: pečiatka operátora {by, at, question, answer} (aj pri resolve);
+                                                  dialóg overí flow odosielateľa (comms send --stamp), server ju iba uloží
                                                   --no-queue: pri nedostupnej pošte sa správa NEZARADÍ do outboxu: kód 2 („comms unavailable … (not queued)“),
                                                   nič neostane; služba ju odmietne aj vtedy, keď k nej dôjde po lehote klienta (--timeout)
                                                   --op-id <id>: ID tohto zápisu od volajúceho (client_op_id, 1–100 znakov z písmen, číslic a ._:-); opakovaný príkaz
@@ -113,8 +115,14 @@ Spoločné voľby: --instance <meno> | --data-dir <cesta> | --config <súbor.jso
 const FLAGS_WITH_VALUE = new Set(['instance', 'data-dir', 'config', 'url', 'key', 'thread', 'outbox', 'timeout', 'client-dir', 'instance-id',
   'sender', 'tcp', 'project', 'topic', 'level', 'text', 'wait-for', 'cancels', 'supersede-key', 'from-project', 'from-topic', 'to-thread', 'id', 'notice', 'decision', 'target',
   'subject', 'holder', 'holder-mode', 'since', 'wait', 'persona', 'visibility', 'holder-machine', 'machine', 'ttl', 'state', 'opened-at', 'next', 'resume-at', 'waiting-operator', 'discussion',
-  'topics', 'due-at', 'base-s', 'brain', 'brain-name', 'to', 'op-id']);
+  'topics', 'due-at', 'base-s', 'brain', 'brain-name', 'to', 'op-id', 'stamp']);
 const BOOL_FLAGS = new Set(['maintainer', 'no-start', 'all', 'help', 'json', 'wake', 'main', 'no-self-restart', 'takeover', 'release', 'close', 'due', 'no-queue']);
+
+/** --stamp <json>: the operator stamp the sender's flow made from the dialog (server stampOf). */
+function stampArg(args) {
+  if (args.stamp == null) return {};
+  try { return { stamp: JSON.parse(String(args.stamp)) }; } catch { throw new CommsError('USAGE', '--stamp musí byť JSON {by, at, question, answer}'); }
+}
 
 export function parseArgs(argv) {
   const out = { _: [], id: [] };
@@ -331,6 +339,7 @@ async function run(cmd, args, cfg, io) {
         from_project: args.fromProject || null, from_topic: args.fromTopic || null,
         ...(args.ttl != null ? { ttl: args.ttl } : {}),
         ...(args.supersedeKey != null ? { supersede_key: args.supersedeKey } : {}),
+        ...stampArg(args),
       }, { queue: !args.noQueue });
     }
     case 'message':
@@ -350,6 +359,7 @@ async function run(cmd, args, cfg, io) {
         ...opId(args),
         id: args.id[0], state: args.state, ...(text != null ? { text } : {}), ...mailboxOf(args, cfg),
         ...(args.waitFor != null ? { wait_for: args.waitFor } : {}), ...(args.cancels != null ? { cancels: args.cancels } : {}),
+        ...stampArg(args),
       });
     }
     case 'settle':

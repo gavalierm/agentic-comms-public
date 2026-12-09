@@ -1078,6 +1078,17 @@ test('discussion with the operator: steer and assist are held, a blocker rings; 
   assert.deepEqual(waker.state.held, {});
 });
 
+// Operator stamp (operator 2026-12-09): a steer whose text an operator approved in a dialog is an operator's instruction:
+// it passes an open discussion as a blocker does (a thread waiting for its own operator took no more mail).
+test('discussion with the operator: a stamped steer rings', async (t) => {
+  const { client, waker, adapter } = await setup(t);
+  await client.turn({ thread: 'thr-1', state: 'open', machine: 'm1', discussion: 'open' });
+  await client.send({ project: 'p', topic: 't', level: 'steer', text: 'do it', thread_id: 'thr-s', stamp: { by: 'op', at: '2026-12-09T09:00:00.000Z', question: 'Send?', answer: 'Yes' } });
+  assert.equal(await waker.pollOnce(500), 1);
+  assert.deepEqual(adapter.calls, [{ holder: 'thr-1', text: `you have mail from alice in topic p/t` }]);
+  assert.deepEqual(waker.state.held, {});
+});
+
 // SIGTERM during a round over many threads (T3 status ~1.2 s each) stopped wake only after the whole round, ~17 s
 // (2026-11-13): the round ends at the next thread once the signal aborts.
 test('continue and keepalive rounds end at the next thread when the signal aborts', async (t) => {

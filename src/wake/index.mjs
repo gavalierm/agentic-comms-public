@@ -348,7 +348,9 @@ export class Waker {
     } catch (e) {
       this.log(`turns: ${e.message}; bez kontroly zaradeného zvončeka`);
     }
-    const inDiscussion = turnsKnown && DISCUSSION_HELD_LEVELS.includes(ev.type) && discussionOpen(record);
+    // A stamped message (an operator approved its text, P-047) passes the discussion as a blocker does (operator 2026-12-09:
+    // a thread waiting for its own operator took no more mail, and the work stood on both ends).
+    const inDiscussion = turnsKnown && DISCUSSION_HELD_LEVELS.includes(ev.type) && !ev.stamped && discussionOpen(record);
     const queuedMark = turnsKnown ? this.state.queued[holder] : null;
     // T3 is asked for every event of a known holder: a closed record does not say the run ended (Stop before the run's end,
     // a bell turn before its hook opened the record).

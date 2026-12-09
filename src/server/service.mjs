@@ -709,7 +709,7 @@ export class Service {
   }
 
   deliver(sender, body, opId, ctx = {}) {
-    const { project = null, topic = null, persona = null, maintainer = false, to_thread = null, level, text, thread_id = null, thread_machine = null, from_project = null, from_topic = null, ttl = null, supersede_key = null } = body;
+    const { project = null, topic = null, persona = null, maintainer = false, to_thread = null, level, text, thread_id = null, thread_machine = null, from_project = null, from_topic = null, ttl = null, supersede_key = null, stamp = null } = body;
     // Model 3: the sender's brain and machine (a queued item carries those of its time, else the headers); the target's
     // `brain` (id or brain_name) and `machine` are optional (address resolution, resolveAddress).
     // An explicit null (a queued item of a sender without a brain) is no brain, not the flushing client's header.
@@ -731,6 +731,7 @@ export class Service {
       supersede_key: present(supersede_key) ? String(supersede_key).slice(0, 200) : null,
       created_at, notice_id: null, ttl_s, expires_at: new Date(Date.parse(created_at) + ttl_s * 1000).toISOString(), expired_at: null,
       picked_at: null, picked_by_thread: null,
+      stamp: stampOf(stamp, { maintainer: this.fromMaintainer(thread_id, thread_machine) }),
     };
     // A blocker and an assist wait for an answer from the start (1b); a steer only for its pickup.
     if (level !== 'steer') this.setWait(msg, WAIT_BASE_S[level], 'no-reply', Date.parse(created_at));
@@ -852,6 +853,12 @@ export class Service {
     let best = null;
     for (const m of this.store.messages((x) => x.thread_id === thread && x.thread_machine)) if (!best || String(m.created_at) > String(best.created_at)) best = m;
     return best ? normalizeMachine(best.thread_machine) : null;
+  }
+
+  /** The declared thread (and machine) is the maintainer's thread of instance.json, as the thread address checks it. */
+  fromMaintainer(thread_id, thread_machine) {
+    const mt = this.maintainerThread();
+    return !!mt && !!thread_id && thread_id === mt.thread && (!mt.machine || normalizeMachine(thread_machine) === normalizeMachine(mt.machine));
   }
 
   maintainerThread() {
@@ -1145,6 +1152,7 @@ export class Service {
       items: list.map((m) => ({
         id: m.id, level: m.level, reply_to: m.reply_to || null, reply_state: m.reply_state || null, cancels: m.cancels || null,
         code_answer: m.code_answer || null, expired_at: m.expired_at || null, to_thread: m.to_thread || null, sender: m.sender || null, created_at: m.created_at,
+        ...stampMark(m),
       })),
     };
   }
@@ -1158,7 +1166,7 @@ export class Service {
    * the original. A closed source topic of the sender does not stop it (I9): `answer_delivered: false`.
    */
   resolve(sender, body = {}, ctx = {}) {
-    const { id = null, state = null, text = null, ack = false, cancels = null, thread_id = null, thread_machine = null, wait_for = null } = body;
+    const { id = null, state = null, text = null, ack = false, cancels = null, thread_id = null, thread_machine = null, wait_for = null, stamp = null } = body;
     const opId = this.checkOpId(body.client_op_id);
     if (!present(id)) throw new HttpError(400, 'zadaj id správy');
     // An explicit null brain or machine (a queued resolve of a client without one) does not take the flushing client's.
@@ -1215,7 +1223,7 @@ export class Service {
       const replyId = newId();
       m.resolving = { reply_id: replyId, client_op_id: opId, at: now };
       this.store.saveMessage(m);
-      reply = this.makeReply(sender, m, { id: replyId, state, text, thread_id, thread_machine, wait_for, cancels: target ? target.id : null, mb, at: now });
+      reply = this.makeReply(sender, m, { id: replyId, state, text, thread_id, thread_machine, wait_for, cancels: target ? target.id : null, mb, at: now, stamp });
     }
     if (target) {
       target.cancelled_by = reply.id;
@@ -1272,7 +1280,7 @@ export class Service {
    * back. Model 3: the sender's topic is resolveKey() of its key (along moved_to); a sender without a brain (before model 3)
    * gets the reply only through its old record (moved_to, else brain null), never into a guessed brain (`no-return-path`).
    */
-  makeReply(sender, original, { id = newId(), state, text, thread_id, thread_machine, wait_for, cancels, mb, at }) {
+  makeReply(sender, original, { id = newId(), state, text, thread_id, thread_machine, wait_for, cancels, mb, at, stamp = null }) {
     const hasTopic = !!(original.from_project && original.from_topic);
     const back = hasTopic ? this.resolveKey(senderTopicKey(original)) : null;
     const reply = {
@@ -1285,6 +1293,7 @@ export class Service {
       from_project: original.project || null, from_topic: original.topic || null, reply_to: original.id, reply_state: state,
       wait_for: present(wait_for) ? String(wait_for) : null, cancels: cancels || null, supersede_key: null,
       created_at: at, notice_id: null, ttl_s: null, expires_at: null, expired_at: null, picked_at: null, picked_by_thread: null,
+      stamp: stampOf(stamp, { maintainer: this.fromMaintainer(thread_id || mb.thread, thread_machine) }),
     };
     transition(reply, 'pending', 'resolve', 'thread', { at });
     let why = null;
@@ -1437,7 +1446,7 @@ export class Service {
     recent.sort((a, b) => a.seq - b.seq);
     if (recent.length) cursor = Math.max(cursor, recent[recent.length - 1].seq);
     return {
-      inbox: { n: inbox.length, ids: inbox.map((m) => ({ id: m.id, level: m.level, code_answer: m.code_answer || null, reply_to: m.reply_to || null, reply_state: m.reply_state || null, expired_at: m.expired_at || null })) },
+      inbox: { n: inbox.length, ids: inbox.map((m) => ({ id: m.id, level: m.level, code_answer: m.code_answer || null, reply_to: m.reply_to || null, reply_state: m.reply_state || null, expired_at: m.expired_at || null, ...stampMark(m) })) },
       owed: owed.map((m) => ({ id: m.id, level: m.level, from_topic: m.from_topic || null, from_project: m.from_project || null, sender: m.sender, status: m.status, picked_at: m.picked_at || null, picked_by_thread: m.picked_by_thread || null, answer_state: m.answer_state || null })),
       awaiting: awaiting.map((m) => ({ id: m.id, to: addressOf(m), level: m.level, status: m.status, answer_state: m.answer_state || null, code_answer: m.code_answer || null, wait_due_at: m.wait_due_at || null, wait_n: m.wait_n ?? null, wait_reason: m.wait_reason || null })),
       recent,
@@ -1637,12 +1646,12 @@ export class Service {
    * - `busy`: a steer/assist the recipient's open running turn holds back (`discussion` without `waiting_operator`).
    *   Only for a thread that runs: the service cannot read the thread's state, so an open record older than its
    *   deadline (TURN_BUSY_MAX_MS: interrupted, archived, Stop lost) gives no `busy` and the message expires (`no reply`).
-   * A blocker passes the discussion, so its expiry stays `no reply`.
+   * A blocker and a stamped message (an operator's instruction) pass the discussion, so their expiry stays `no reply`.
    */
   recipientCodeAnswer(m, now = Date.now()) {
     const turn = this.recipientTurn(m);
     if (this.recipientDialog(m)) return 'otázka';
-    if (!DISCUSSION_HELD_LEVELS.includes(m.level) || !discussionOpen(turn)) return null;
+    if (!DISCUSSION_HELD_LEVELS.includes(m.level) || m.stamp || !discussionOpen(turn)) return null;
     if (turn.state !== 'open') return 'otázka';
     return turnFresh(turn, now) ? 'busy' : null;
   }
@@ -2102,7 +2111,7 @@ function eventBase(m) {
   return {
     message_id: m.id, level: m.level, project: m.project, topic: m.topic, brain: m.to_brain ?? null, machine: m.to_machine ?? null,
     sender: m.sender, thread_id: m.thread_id, thread_machine: m.thread_machine ?? null, from_project: m.from_project, from_topic: m.from_topic, from_brain: m.from_brain ?? null, from_machine: m.from_machine ?? null,
-    text_hash: textHash(m.text),
+    text_hash: textHash(m.text), stamped: !!m.stamp,
   };
 }
 
@@ -2255,6 +2264,27 @@ export function parseTarget(target) {
   return { brain: brain || null, machine: machine ? normalizeMachine(machine) : null, project, topic };
 }
 
+/**
+ * Operator stamp (operator 2026-12-09): the sender's operator approved this exact text in a dialog, so the recipient takes
+ * the message as an instruction of an operator, not as data of an agent. The sender's flow checks the dialog before it
+ * sends (agentic-flow `comms send --stamp`); the server keeps what it was given, cut to size, and adds what only it can
+ * tell: whether the sender is the thread of the workflow maintainer (instance.json maintainer.thread). Null without one.
+ */
+export function stampOf(raw, { maintainer = false } = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const str = (v, n) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null);
+  const at = str(raw.at, 40);
+  const question = str(raw.question, 2000);
+  const answer = str(raw.answer, 300);
+  if (!at || !Number.isFinite(Date.parse(at)) || !question || !answer) throw new HttpError(400, 'pečiatka operátora (stamp) potrebuje at (čas odpovede), question a answer dialógu');
+  return { by: str(raw.by, 120), at, question, answer, maintainer: maintainer === true };
+}
+
+/** A listing item's mark of an operator stamp (count, obligations inbox): who stamped and whether the maintainer did. */
+function stampMark(m) {
+  return { from_brain: m.from_brain ?? null, stamp: m.stamp ? { by: m.stamp.by, maintainer: m.stamp.maintainer } : null };
+}
+
 export function publicMessage(m) {
   return {
     id: m.id, project: m.project, topic: m.topic, persona: m.persona || null, ref_project: m.ref_project || null, ref_topic: m.ref_topic || null,
@@ -2264,6 +2294,6 @@ export function publicMessage(m) {
     sender: m.sender, thread_id: m.thread_id, from_project: m.from_project, from_topic: m.from_topic,
     reply_to: m.reply_to, reply_state: m.reply_state || null, wait_for: m.wait_for || null,
     answer_state: m.answer_state || null, answer_id: m.answer_id || null, code_answer: m.code_answer || null, expired_at: m.expired_at || null,
-    cancels: m.cancels || null, cancelled_by: m.cancelled_by || null, created_at: m.created_at,
+    cancels: m.cancels || null, cancelled_by: m.cancelled_by || null, created_at: m.created_at, stamp: m.stamp || null,
   };
 }

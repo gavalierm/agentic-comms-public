@@ -403,14 +403,17 @@ export class Waker {
     // reminder is no new copy either; one held before this point (running, queued) is counted now (review 2026-11-18).
     const counted = !!(ev.counted || ev.reminder);
     const repeats = counted ? (prev?.count || 1) : prev && prev.hash === ev.text_hash ? prev.count + 1 : 1;
-    // Repeat detection only for events with a body hash (blocker/reply).
-    if (ev.text_hash && !counted) this.state.last[dir] = { hash: ev.text_hash, count: repeats, at: now };
+    // Repeat detection only for events with a body hash (blocker/reply). A copy the operator stamped is no loop of agents
+    // (2026-12-09: the update order of the same text after every release, approved once, waited 30 min for the reminder):
+    // it neither counts nor stops; the hourly limit of the pair still bounds it.
+    const loopCheck = !!ev.text_hash && !counted && !ev.stamped;
+    if (loopCheck) this.state.last[dir] = { hash: ev.text_hash, count: repeats, at: now };
     this.state.prune(now);
     const recent = this.state.rings[pair] || [];
 
     let limit = null;
     const lim = pairLimit(ev, this.opts.limitPerHour);
-    if (ev.text_hash && !counted && repeats >= this.opts.stopOnRepeat) limit = { reason: 'repeat', detail: `rovnaká správa ${repeats}× za sebou (${dir})` };
+    if (loopCheck && repeats >= this.opts.stopOnRepeat) limit = { reason: 'repeat', detail: `rovnaká správa ${repeats}× za sebou (${dir})` };
     else if (recent.length >= lim) limit = { reason: 'hour', limit: lim, detail: `${recent.length} zobudení za poslednú hodinu (${pair}), limit ${lim}` };
 
     if (limit) {

@@ -294,6 +294,11 @@ test('the same message twice in a row stops waking; a different one resumes', as
   await client.send({ project: 'p', topic: 't', level: 'blocker', text: 'same text', from_project: 'z', from_topic: 'z' });
   await waker.pollOnce(500);
   assert.equal(adapter.calls.length, 3);
+  // A stamped copy of the same text is the operator's order, no loop (2026-12-09): it rings every time.
+  const stamp = { by: 'op', at: '2026-12-09T09:00:00.000Z', question: 'Send?', answer: 'Yes' };
+  for (let i = 0; i < 2; i += 1) await client.send({ project: 'p', topic: 't', level: 'assist', text: 'update order', from_project: 'q', from_topic: 'u', stamp });
+  await waker.pollOnce(500);
+  assert.equal(adapter.calls.length, 5);
 });
 
 // bob 2026-11-02: operator mode still rings the holder, besides creating the notice.

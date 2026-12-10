@@ -23,7 +23,10 @@ test('to_thread: only the maintainer thread sends it; rung on the thread\'s mach
     await assert.rejects(a.send({ to_thread: R, level: 'assist', text: 'x', thread_id: MT, thread_machine: 'myserver' }), (e) => e.status === 404);
     assert.equal(messages(), 0);
     // The remote thread wrote the maintainer once from its machine: the server knows where it runs.
-    await a.send({ maintainer: true, level: 'assist', text: 'test', thread_id: R, thread_machine: 'doma-pc' });
+    const m0 = await a.send({ maintainer: true, level: 'assist', text: 'test', thread_id: R, thread_machine: 'doma-pc' });
+    assert.deepEqual([m0.status, m0.to_thread], ['pending', MT]);
+    const e0 = (await a.events(0)).find((e) => e.message_id === m0.id);
+    assert.deepEqual([e0.holder, e0.holder_machine], [MT, 'myserver'], 'rung on the machine of the maintainer thread');
     const before = messages();
     await assert.rejects(a.send({ to_thread: R, level: 'assist', text: 'x', thread_id: 'thread-other', thread_machine: 'myserver' }), (e) => e.status === 403);
     await assert.rejects(a.send({ to_thread: R, level: 'assist', text: 'x', thread_id: MT, thread_machine: 'elsewhere' }), (e) => e.status === 403, 'the maintainer thread id from another machine');
@@ -44,6 +47,7 @@ test('to_thread: only the maintainer thread sends it; rung on the thread\'s mach
     await a.resolve({ id: r.id, state: 'hotovo', text: 'pong', thread: R, thread_id: R });
     const back = await a.receive({ thread: MT });
     assert.ok(back.some((m) => m.reply_to === r.id && /pong/.test(m.text)), JSON.stringify(back.map((m) => [m.id, m.reply_to])));
+    assert.ok(back.some((m) => m.id === m0.id && /test/.test(m.text)), 'the maintainer reads its mail without a restart');
     // Operator stamp (operator 2026-12-09): the text an operator approved in a dialog travels with its stamp; only the
     // server tells whether the stamping thread is the maintainer's (the recipient trusts it in any brain then).
     const stamp = { by: 'myserver', at: '2026-12-09T09:00:00.000Z', question: 'Poslať?', answer: 'Áno, pošli' };

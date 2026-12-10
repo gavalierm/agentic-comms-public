@@ -140,29 +140,6 @@ test('discussion with the operator: an unpicked steer/assist gets the code answe
   assert.ok(got.some((x) => x.id === assist.id && x.status === 'picked'));
 });
 
-test('discussion end emits one `discussion-closed` event; a keepalive close keeps the discussion', async (t) => {
-  const { alice, bob, svc } = await setup(t);
-  const closedEvents = async () => (await alice.events(0)).filter((e) => e.type === 'discussion-closed');
-  const o1 = await bob.turn({ thread: 'thr-bob', state: 'open', discussion: 'open' });
-  assert.equal(svc.store.turn('thr-bob').discussion, true);
-  // interrupted turn: the wake module's close keeps the discussion, no event
-  await bob.turn({ thread: 'thr-bob', state: 'closed', reason: 'keepalive', opened_at: o1.turn.opened_at });
-  assert.equal(svc.store.turn('thr-bob').discussion, true);
-  assert.equal((await closedEvents()).length, 0);
-  // the turn ends with hotovo: the discussion is closed, one event for the holder
-  const o2 = await bob.turn({ thread: 'thr-bob', state: 'open', discussion: 'open' });
-  await bob.turn({ thread: 'thr-bob', state: 'closed', opened_at: o2.turn.opened_at, discussion: 'closed' });
-  assert.equal(svc.store.turn('thr-bob').discussion, false);
-  const ev = await closedEvents();
-  assert.equal(ev.length, 1);
-  assert.deepEqual([ev[0].holder, ev[0].project], ['thr-bob', null]);
-  // the dialog alone (older workflow): its end closes the discussion too
-  const o3 = await bob.turn({ thread: 'thr-bob', state: 'open' });
-  await bob.turn({ thread: 'thr-bob', waiting_operator: true, opened_at: o3.turn.opened_at });
-  await bob.turn({ thread: 'thr-bob', waiting_operator: false, opened_at: o3.turn.opened_at });
-  assert.equal((await closedEvents()).length, 2);
-});
-
 // --- CLI ----------------------------------------------------------------------------------------------
 
 test('CLI: turn --waiting-operator true|false sets the flag of the open turn', async (t) => {

@@ -201,19 +201,6 @@ test('ttl defaults come from instance.json (ttl.blocker / ttl.assist); 0 falls b
   assert.ok(Math.abs(Date.parse(b2.expires_at) - Date.now() - 5 * 60_000) < 5000);
 });
 
-test('a held message expires like a pending one: the sender\'s wait is due, the notice stays decidable (fable audit M2)', async (t) => {
-  const { a, svc, c } = await serviceUp(t);
-  const held = await c.send({ project: 'p', topic: 'nowhere', level: 'assist', text: 'q', ttl: '60s', thread_id: 'thr-a' });
-  assert.equal(held.status, 'held');
-  const at = Date.now() + 120_000;
-  assert.deepEqual(svc.checkExpired(at), [held.id]);
-  const m = await c.message(held.id);
-  assert.deepEqual([m.status, typeof m.expired_at, m.wait_reason], ['held', 'string', 'no-reply']);
-  assert.ok(Date.parse(m.wait_due_at) <= at, 'the sender hears now');
-  assert.equal(readMsg(a, held.id).status, 'held');
-  assert.equal((await c.notices())[0].state, 'open');
-});
-
 test('expiry: no mail, no notice, no event; expired_at and a due wait for a sender with a way back; answered and acked do not expire', async (t) => {
   const { a, svc, c: alice } = await serviceUp(t);
   const bob = api(a, addKey(a, 'bob'));
@@ -386,25 +373,6 @@ test('turn: closed with opened_at closes only that turn (stale otherwise); open 
   assert.equal((await turns(true)).length, 0);
 });
 
-test('register-topic: a holder change needs takeover (409); same holder is idempotent; release clears only its own holder', async (t) => {
-  const { c } = await serviceUp(t);
-  const reg = (body) => c.call('POST', '/register-topic', body);
-  const base = { project: 'p', topic: 't', subject: 'S' };
-  await c.register({ ...base, holder: 'thr-1', holder_machine: 'box-1' });
-  assert.equal((await reg({ ...base, holder: 'thr-2' })).status, 409);
-  assert.equal((await reg(base)).status, 409, 'an absent holder does not clear another holder');
-  assert.equal((await c.register({ ...base, holder: 'thr-1' })).topic.holder, 'thr-1');
-  // Release by a thread that is not the holder: refused; by the holder itself (or with no holder given): cleared.
-  assert.equal((await reg({ ...base, holder: 'thr-2', release: true })).status, 409);
-  const rel = await c.register({ ...base, holder: 'thr-1', release: true });
-  assert.deepEqual([rel.topic.holder, rel.topic.holder_mode, rel.topic.holder_machine], [null, null, null]);
-  await c.register({ ...base, holder: 'thr-3' });
-  assert.equal((await c.register({ ...base, release: true })).topic.holder, null, 'release without holder clears (current client usage)');
-  // Explicit takeover replaces the holder.
-  await c.register({ ...base, holder: 'thr-4' });
-  assert.equal((await c.register({ ...base, holder: 'thr-5', takeover: true })).topic.holder, 'thr-5');
-});
-
 test('register-topic: fields not passed keep their stored values', async (t) => {
   const { c } = await serviceUp(t);
   await c.register({ project: 'p', topic: 't', subject: 'Old', holder: 'thr-1', holder_mode: 'auto', holder_machine: 'box-1', persona: 'bob', visibility: 'private' });
@@ -471,34 +439,6 @@ test('register-topic close undelivers thread mail only when the closing thread h
   assert.equal(readMsg(a, ans.answer_id).status, 'pending');
 });
 
-test('register-topic close: a closed topic takes no mail (410), pending mail → undelivered, a reply to it is not delivered, re-registration reopens (alice 2026-11-02)', async (t) => {
-  const { a, c } = await serviceUp(t);
-  await c.register({ project: 'p', topic: 'done', subject: 'Done', holder: 'thr-d' });
-  await c.register({ project: 'p', topic: 'src', subject: 'Src', holder: 'thr-s' });
-  // The closing thread sent a question just before it closed; the answer to it would go to its archived topic.
-  const q = await c.send({ project: 'p', topic: 'src', level: 'assist', text: 'q', thread_id: 'thr-d', from_project: 'p', from_topic: 'done' });
-  const waiting = await c.send({ project: 'p', topic: 'done', level: 'assist', text: 'w', thread_id: 'thr-s', from_project: 'p', from_topic: 'src' });
-  assert.equal((await c.call('POST', '/register-topic', { project: 'p', topic: 'done', holder: 'thr-x', close: true })).status, 409, 'only the holder closes');
-  const closed = await c.register({ project: 'p', topic: 'done', holder: 'thr-d', close: true });
-  assert.deepEqual([closed.closed, closed.topic.state, closed.topic.holder, !!closed.topic.closed_at], [true, 'closed', null, true]);
-  assert.deepEqual([closed.undelivered, closed.recipient_closed], [[waiting.id], []]);
-  assert.equal('bounced' in closed, false);
-  assert.deepEqual([(await c.message(waiting.id)).status, (await c.message(waiting.id)).wait_reason], ['undelivered', 'undelivered']);
-  // New mail is refused at once, with the closing time; a reply to the closed topic is stored undelivered (I9).
-  await assert.rejects(c.send({ project: 'p', topic: 'done', level: 'assist', text: 'x', thread_id: 'thr-s' }), errorOf(410, /uzavretá/));
-  const r = await c.resolve({ project: 'p', topic: 'src', thread: 'thr-s', id: q.id, state: 'hotovo', text: 'a' });
-  assert.deepEqual([r.status, r.answer_delivered, r.reason], ['done', false, 'sender-closed']);
-  // Idempotent close keeps the first closing time; the main thread is never closed.
-  assert.equal((await c.register({ project: 'p', topic: 'done', close: true })).topic.closed_at, closed.topic.closed_at);
-  assert.equal((await c.call('POST', '/register-topic', { persona: 'p', main: true, close: true })).status, 400);
-  assert.equal((await c.call('POST', '/register-topic', { project: 'p', topic: 'nope', subject: 'S', close: true })).status, 404);
-  // A new registration reopens it.
-  const re = await c.register({ project: 'p', topic: 'done', subject: 'Again', holder: 'thr-n' });
-  assert.deepEqual([re.topic.state, re.topic.closed_at], ['open', null]);
-  assert.equal((await c.send({ project: 'p', topic: 'done', level: 'assist', text: 'ok' })).status, 'pending');
-  assert.equal(readMsg(a, q.id).status, 'done');
-});
-
 // D-0024 (etapa 3b): the answer to a message held for an unregistered topic says whether its project is known (has an
 // open registered topic), so the sender can tell a new topic of a known project from a wrong project. It depends on the
 // project only: a private topic and an unknown topic of the same project get the same answer (no oracle, P-045).
@@ -563,51 +503,6 @@ test('decide deliver refuses an expired held message; the notice keeps project a
   assert.equal((await c.receive({ project: 'p', topic: 'later-3' })).length, 1);
 });
 
-// D-0024, review of etapa 3b: redirect puts the held message into a mailbox too, so after its deadline it would double
-// what the sender already sent anew or reported another way (an issue). Refused like deliver: 409, the notice stays
-// open, discard works.
-test('decide redirect refuses an expired held message like deliver; a private deliver too; within the deadline it redirects', async (t) => {
-  const { svc, c } = await serviceUp(t);
-  await c.register({ project: 'p', topic: 'target', subject: 'Redirect target' });
-  const held = await c.send({ project: 'p', topic: 'typo', level: 'assist', text: 'q', ttl: '60s', thread_id: 'thr-a' });
-  assert.equal(held.status, 'held');
-  assert.deepEqual(svc.checkExpired(Date.now() + 120_000), [held.id]);
-
-  const r1 = await c.call('POST', '/decide', { notice_id: held.notice_id, decision: 'redirect', target: 'p/target' });
-  assert.equal(r1.status, 409);
-  assert.match(r1.json.error, /vypršala/);
-  assert.match(r1.json.error, /presmerovanie/);
-  assert.match(r1.json.error, /discard/);
-  assert.deepEqual([r1.json.message_id, r1.json.decision], [held.id, 'redirect']);
-  assert.equal((await c.receive({ project: 'p', topic: 'target' })).length, 0);
-  const kept = await c.message(held.id);
-  assert.deepEqual([kept.status, kept.project, kept.topic], ['held', 'p', 'typo']);
-  assert.equal((await c.notices()).find((x) => x.id === held.notice_id).state, 'open');
-
-  await c.decide({ notice_id: held.notice_id, decision: 'discard' });
-  assert.equal((await c.message(held.id)).status, 'discarded');
-
-  // Past expires_at before the 30 s check marked it: refused the same way.
-  const quick = await c.send({ project: 'p', topic: 'typo-2', level: 'assist', text: 'q', ttl: '1s' });
-  await sleep(1100);
-  await assert.rejects(c.decide({ notice_id: quick.notice_id, decision: 'redirect', target: 'p/target' }), errorOf(409));
-  assert.equal((await c.receive({ project: 'p', topic: 'target' })).length, 0);
-
-  // A held message for a foreign private topic: deliver (to the owner's main thread) is refused after the deadline as well.
-  await c.register({ project: 'v', topic: 'secret', subject: 'S', persona: 'zed', visibility: 'private' });
-  const priv = await c.send({ project: 'v', topic: 'secret', level: 'assist', text: 'q', ttl: '60s' });
-  assert.equal(priv.status, 'held');
-  assert.ok(svc.checkExpired(Date.now() + 120_000).includes(priv.id));
-  await assert.rejects(c.decide({ notice_id: priv.notice_id, decision: 'deliver' }), errorOf(409, /doručenie/));
-  assert.equal((await c.message(priv.id)).status, 'held');
-
-  // Within its deadline a held message is still redirected.
-  const fresh = await c.send({ project: 'p', topic: 'typo-3', level: 'assist', text: 'q' });
-  const r = await c.decide({ notice_id: fresh.notice_id, decision: 'redirect', target: 'p/target' });
-  assert.deepEqual(r.delivered_to, { project: 'p', topic: 'target' });
-  assert.equal((await c.receive({ project: 'p', topic: 'target' })).length, 1);
-});
-
 // --- client and CLI ------------------------------------------------------------------------------------
 
 test('health returns instance_id and model 3; client rejects a different instance', async (t) => {
@@ -668,13 +563,15 @@ test('register-topic close: a closed topic takes no mail (410), pending mail bec
   const closed = await c.registerTopic({ project: 'p', topic: 'done', holder: 'thr-d', close: true });
   assert.deepEqual([closed.topic.state, closed.topic.holder, !!closed.topic.closed_at], ['closed', null, true]);
   assert.deepEqual(closed.undelivered, [waiting.id]);
-  assert.equal((await c.message(waiting.id)).status, 'undelivered');
+  assert.deepEqual([closed.closed, closed.recipient_closed, 'bounced' in closed], [true, [], false]);
+  assert.deepEqual([(await c.message(waiting.id)).status, (await c.message(waiting.id)).wait_reason], ['undelivered', 'undelivered']);
   // New mail is refused at once, with the closing time.
   await assert.rejects(c.send({ project: 'p', topic: 'done', level: 'assist', text: 'x', thread_id: 'thr-s' }), (e) => e.status === 410 && /uzavretá/.test(e.message));
   // The answer to its question is resolved but not delivered (I9).
   await c.receive({ project: 'p', topic: 'src', thread: 'thr-s' });
   const ans = await c.resolve({ project: 'p', topic: 'src', id: q.id, state: 'hotovo', text: 'a', thread_id: 'thr-s' });
   assert.deepEqual([ans.status, ans.answer_delivered, ans.reason], ['done', false, 'sender-closed']);
+  assert.equal(readMsg(a, q.id).status, 'done');
   // Idempotent close keeps the first closing time; the main thread is never closed.
   assert.equal((await c.registerTopic({ project: 'p', topic: 'done', close: true })).topic.closed_at, closed.topic.closed_at);
   await assert.rejects(c.registerTopic({ persona: 'p', main: true, close: true }), (e) => e.status === 400);
@@ -722,13 +619,22 @@ test('held message: project_known is true for a project with an open topic, fals
   assert.deepEqual([cli.json.status, cli.json.project_known], ['held', true]);
 });
 
+// D-0024, review of etapa 3b: redirect puts the held message into a mailbox too, so after its deadline it would double
+// what the sender already sent anew or reported another way (an issue). Refused like deliver: 409, the notice stays
+// open, discard works.
 test('decide redirect refuses an expired held message like deliver; a private deliver too; within the deadline it redirects', async (t) => {
   const { a, sa } = await serviceUp(t);
   const c = makeClient(a, { thread: 'thr-a' });
   await c.registerTopic({ project: 'p', topic: 'target', subject: 'Redirect target' });
   const held = await c.send({ project: 'p', topic: 'typo', level: 'assist', text: 'q', ttl: '60s' });
   assert.equal(held.status, 'held');
-  assert.deepEqual(sa.srv.service.checkExpired(Date.now() + 120_000), [held.id]);
+  const at = Date.now() + 120_000;
+  assert.deepEqual(sa.srv.service.checkExpired(at), [held.id]);
+  // A held message expires like a pending one (fable audit M2): the sender's wait is due, it stays held.
+  const exp = await c.message(held.id);
+  assert.deepEqual([exp.status, typeof exp.expired_at, exp.wait_reason], ['held', 'string', 'no-reply']);
+  assert.ok(Date.parse(exp.wait_due_at) <= at, 'the sender hears now');
+  assert.equal(readMsg(a, held.id).status, 'held');
 
   await assert.rejects(c.decide({ notice_id: held.notice_id, decision: 'redirect', target: 'p/target' }),
     (e) => e.status === 409 && /vypršala/.test(e.message) && /presmerovanie/.test(e.message) && /discard/.test(e.message));

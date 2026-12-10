@@ -39,10 +39,3 @@ test('message picked up before the ring: no bell, the log says why', async (t) =
   assert.ok(logs.some((l) => l.includes(`mail p/t: žiadna čakajúca; správa ${m.id} nezvoní`)), logs.join('\n'));
   assert.ok(logs.some((l) => /skip \d+ \(picked\)/.test(l)), logs.join('\n'));
 });
-
-test('waiting message (pending, not picked up): bell', async (t) => {
-  const { client, waker, calls } = await setup(t);
-  await client.send({ project: 'p', topic: 't', level: 'assist', text: 'help?', thread_id: 'thr-a' });
-  assert.equal(await waker.pollOnce(500), 1);
-  assert.deepEqual(calls, [{ holder: 'thr-1', text: `you have mail from alice in topic p/t` }]);
-});

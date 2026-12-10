@@ -60,15 +60,6 @@ test('a call without version headers still works and is recorded with null versi
   assert.ok(!(await clientOn(a, { machine: 'srv' }).clients()).some((x) => x.machine === 'legacy'));
 });
 
-test('a call without the workflow version (wake, direct CLI) keeps the recorded workflow version', async (t) => {
-  const a = await up(t);
-  await clientOn(a, { machine: 'm2', workflow: 'v9' }).notices();
-  const clients = await clientOn(a, { machine: 'm2' }).clients();
-  const m2 = clients.filter((x) => x.machine === 'm2');
-  assert.equal(m2.length, 1);
-  assert.equal(m2[0].workflow_version, 'v9');
-});
-
 test('a changed workflow version replaces the record of the same sender and machine', async (t) => {
   const a = await up(t);
   await clientOn(a, { machine: 'm1', workflow: 'v1' }).notices();
@@ -77,4 +68,7 @@ test('a changed workflow version replaces the record of the same sender and mach
   const m1 = clients.filter((x) => x.machine === 'm1');
   assert.equal(m1.length, 1);
   assert.equal(m1[0].workflow_version, 'v2');
+  // A call without the workflow version (wake, direct CLI) keeps the recorded one.
+  const kept = (await clientOn(a, { machine: 'm1' }).clients()).filter((x) => x.machine === 'm1');
+  assert.deepEqual(kept.map((x) => x.workflow_version), ['v2']);
 });

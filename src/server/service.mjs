@@ -740,10 +740,10 @@ export class Service {
     if (level !== 'steer') this.setWait(msg, WAIT_BASE_S[level], 'no-reply', Date.parse(created_at));
     let resolved = null;
 
-    if (present(to_thread)) {
+    if (present(to_thread) && maintainer !== true) {
       // Thread address (operator 2026-11-18): a new message to a thread by its id, only from the maintainer's thread; the
       // machine comes from what the server knows of that thread, so wake rings it where it runs (else it would bounce).
-      if (maintainer === true || project != null || topic != null || persona != null) throw new HttpError(400, 'adresa vlákna (to_thread) sa nekombinuje s maintainer, project, topic ani persona');
+      if (project != null || topic != null || persona != null) throw new HttpError(400, 'adresa vlákna (to_thread) sa nekombinuje s project, topic ani persona');
       requireThread(to_thread);
       const mt = this.maintainerThread();
       // The thread and, when the instance names it, the machine of the maintainer (both declared, as every thread mailbox).
@@ -761,11 +761,14 @@ export class Service {
     if (maintainer === true) {
       // Maintainer address (operator 2026-11-16): the T3 thread of the workflow maintainer, set as maintainer.thread in
       // instance.json (read at every send, no restart). No thread set: refused, the sender files an issue instead. A
-      // thread that is archived or gone bounces in wake (undelivered), so the sender learns that too.
+      // thread that is archived or gone bounces in wake (undelivered), so the sender learns that too. With to_thread: the
+      // maintainer thread the operator named (operator 2026-12-10: a report for the board went to the mail's maintainer
+      // thread, not to the maintainer thread that works on the board); it runs on the maintainer's machine, as that one.
       if (project != null || topic != null || persona != null) throw new HttpError(400, 'adresa správcu (maintainer) sa nekombinuje s project, topic ani persona');
       const mt = this.maintainerThread();
       if (!mt) throw new HttpError(404, 'na tomto serveri nie je nastavené vlákno správcu (instance.json maintainer.thread)');
-      msg.to_thread = mt.thread;
+      if (present(to_thread)) requireThread(to_thread);
+      msg.to_thread = present(to_thread) ? to_thread : mt.thread;
       msg.to_thread_machine = mt.machine;
       transition(msg, 'pending', 'send', 'thread', { at: created_at });
       this.beginSend(msg, opId);

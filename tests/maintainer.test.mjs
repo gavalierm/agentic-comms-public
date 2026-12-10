@@ -31,27 +31,17 @@ test('send --maintainer without maintainer.thread is refused with 404 and stores
   } finally { await done(); }
 });
 
-test('send --maintainer is pending in the thread mailbox, rings that thread on its machine, and is read without restart', async () => {
+test('send --maintainer combines only with a maintainer thread the operator named, rung on the maintainer machine', async () => {
   const { inst, a, done } = await setup();
   try {
-    setMaintainer(inst, { thread: MT, machine: 'myserver' });
-    const r = await a.send({ maintainer: true, level: 'assist', text: 'report one', thread_id: SENDER });
-    assert.equal(r.status, 'pending');
-    assert.equal(r.to_thread, MT);
-    const ev = (await a.events(0)).find((e) => e.message_id === r.id);
-    assert.equal(ev.holder, MT);
-    assert.equal(ev.holder_machine, 'myserver');
-    const got = await a.receive({ thread: MT });
-    assert.deepEqual(got.map((m) => m.id), [r.id]);
-    assert.match(got[0].text, /report one/);
-  } finally { await done(); }
-});
-
-test('send --maintainer does not combine with another address', async () => {
-  const { inst, a, done } = await setup();
-  try {
-    setMaintainer(inst, { thread: MT });
+    setMaintainer(inst, { thread: MT, machine: 'gma' });
     await assert.rejects(a.send({ maintainer: true, project: 'p', topic: 't', level: 'assist', text: 'x' }), (e) => e.status === 400);
+    // Operator 2026-12-10: the report for the board belonged to the maintainer thread that works on the board.
+    const r = await a.send({ maintainer: true, to_thread: 'thread-board', level: 'assist', text: 'report', thread_id: SENDER });
+    const m = JSON.parse(fs.readFileSync(path.join(inst.dir, 'messages', `${r.id}.json`), 'utf8'));
+    assert.deepEqual([m.status, m.to_thread, m.to_thread_machine], ['pending', 'thread-board', 'gma']);
+    assert.deepEqual((await a.receive({ thread: 'thread-board' })).map((x) => x.id), [r.id]);
+    assert.deepEqual(await a.receive({ thread: MT }), []);
   } finally { await done(); }
 });
 

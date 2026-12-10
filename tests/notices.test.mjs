@@ -135,29 +135,6 @@ test('notify.command runs for blocker notices and receives the notice on stdin',
   assert.equal((mail.match(/Subject:/g) || []).length, 1, 'assist did not notify');
 });
 
-test('TCP listener requires the bearer key and the model header; HTML page available over TCP', async (t) => {
-  const a = makeInstance('a');
-  const sa = await startInstance(a, { tcp: { host: '127.0.0.1', port: 0 } });
-  t.after(async () => { await sa.stop(); cleanup(a.dir); });
-  const { port } = sa.srv.tcp;
-  assert.ok(port > 0);
-  assert.equal(a.store.serverInfo().tcp.port, port);
-  const url = `http://127.0.0.1:${port}`;
-  const model = { 'X-Comms-Model': '3' };
-
-  const health = await (await fetch(`${url}/health`)).json();
-  assert.deepEqual([health.instance_id, health.model], [a.instanceId, 3]);
-  const anon = await fetch(`${url}/notices`, { headers: model });
-  assert.equal(anon.status, 401);
-  const noModel = await fetch(`${url}/notices`, { headers: { Authorization: `Bearer ${a.key}` } });
-  assert.equal(noModel.status, 426);
-  const authed = await fetch(`${url}/notices`, { headers: { ...model, Authorization: `Bearer ${a.key}` } });
-  assert.equal(authed.status, 200);
-  const page = await fetch(`${url}/?key=${encodeURIComponent(a.key)}`);
-  assert.equal(page.status, 200);
-  assert.match(await page.text(), /Žiadne otvorené oznamy/);
-});
-
 // --- client -------------------------------------------------------------------------------------------
 
 test('TCP listener requires the bearer key and model 2; HTML page available over TCP; remote client', async (t) => {
@@ -169,10 +146,11 @@ test('TCP listener requires the bearer key and model 2; HTML page available over
   assert.equal(a.store.serverInfo().tcp.port, port);
   const url = `http://127.0.0.1:${port}`;
 
-  const health = await fetch(`${url}/health`);
-  assert.equal((await health.json()).instance_id, a.instanceId);
+  const health = await (await fetch(`${url}/health`)).json();
+  assert.deepEqual([health.instance_id, health.model], [a.instanceId, 3]);
   const anon = await fetch(`${url}/notices`, { headers: { 'X-Comms-Model': '3' } });
   assert.equal(anon.status, 401);
+  assert.equal((await fetch(`${url}/notices`, { headers: { Authorization: `Bearer ${a.key}` } })).status, 426, 'no model header');
   const authed = await fetch(`${url}/notices`, { headers: { 'X-Comms-Model': '3', Authorization: `Bearer ${a.key}` } });
   assert.equal(authed.status, 200);
   const page = await fetch(`${url}/?key=${encodeURIComponent(a.key)}`);

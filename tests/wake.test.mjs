@@ -821,6 +821,10 @@ test('T3 start time parsing (ISO, epoch, @epoch, systemctl) and since_command; a
   assert.deepEqual(await mk(JSON.stringify({ thread: { status: 'completed', activeRunId: null, archived: true } })).status('thr-1'), { ok: true, running: false, status: 'completed', archived: true, run: null });
   assert.equal((await mk('not json').status('thr-1')).ok, false);
   assert.equal((await mk('{}', '4').status('thr-1')).ok, false);
+  const noThread = await mk(JSON.stringify({ id: 'x' })).status('thr-1');
+  assert.equal(noThread.ok, false);
+  assert.notEqual(noThread.running, false, 'exit 0 without a thread object is unknown, never running:false');
+  assert.equal((await mk(JSON.stringify({ thread: 'x' })).status('thr-1')).ok, false, 'thread must be an object');
   assert.deepEqual(JSON.parse(fs.readFileSync(logFile, 'utf8').trim().split('\n')[0]), ['thread', 'show', '--json', 'thr-1']);
 });
 
@@ -900,15 +904,6 @@ test('turn records accept T3 thread ids (mcp:<uuid>) and keepalive rings them', 
   assert.deepEqual(out.map((x) => x.action), ['rang']);
   assert.equal(adapter.calls[0].holder, thread);
   await assert.rejects(client.turn({ thread: '../x', state: 'open' }), /thread/);
-});
-
-// The ok:true running/completed shapes and `not json` are asserted in the T3 start time / adapter status test.
-test('t3 status: exit 0 JSON without a thread object is an unknown state (ok:false), never running:false', async () => {
-  const status = (script) => createT3Adapter({ statusCommand: [process.execPath, '-e', script] }).status('thr-1');
-  const noThread = await status('console.log(JSON.stringify({ id: "x" }))');
-  assert.equal(noThread.ok, false);
-  assert.notEqual(noThread.running, false);
-  assert.equal((await status('console.log(JSON.stringify({ thread: "x" }))')).ok, false, 'thread must be an object');
 });
 
 test('keepalive: closing a turn closes only that turn; a newer open turn of the same thread stays open', async (t) => {

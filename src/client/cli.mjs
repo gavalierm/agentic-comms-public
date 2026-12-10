@@ -43,7 +43,8 @@ Správy (vyžadujú kľúč: --key, COMMS_KEY alebo "key" v --config; model poš
                                                   adresa: projekt+téma, alebo persona (+projekt, +téma); persona bez
                                                   témy, ktorú vlastní, ide do hlavného vlákna persony (@<persona>/main)
                                                   --maintainer: vlákno T3 správcu workflow (instance.json maintainer.thread);
-                                                  bez nastaveného vlákna 404, archivované/neexistujúce vlákno → undelivered
+                                                  bez nastaveného vlákna 404, archivované/neexistujúce vlákno → undelivered;
+                                                  --maintainer --to-thread <id>: vlákno správcu, ktoré menoval operátor (stroj správcu)
                                                   --ttl: lehota na prevzatie správy (90s, 5m, 30m, sekundy; skracuje, nie predlžuje; blocker a steer najviac 5m, assist 30m)
                                                   predvolené ttl: blocker a steer 5m, assist 30m (instance.json ttl.<úroveň>)
                                                   --supersede-key <kľúč>: nová správa s rovnakým kľúčom od toho istého odosielateľa na tú istú adresu nahradí ešte neprevzatú
@@ -316,7 +317,7 @@ async function run(cmd, args, cfg, io) {
       need('level');
       if (!LEVELS.includes(args.level)) throw new CommsError('REJECTED', `neznáma úroveň „${args.level}“; platné úrovne: ${LEVELS.join('|')}`, { status: 400 });
       if (args.maintainer && (args.project || args.topic || args.persona || args.to)) throw new CommsError('USAGE', '--maintainer sa nekombinuje s --to, --project, --topic ani --persona');
-      if (args.toThread && (args.maintainer || args.project || args.topic || args.persona || args.to)) throw new CommsError('USAGE', '--to-thread sa nekombinuje s --to, --maintainer, --project, --topic ani --persona');
+      if (args.toThread && (args.project || args.topic || args.persona || args.to)) throw new CommsError('USAGE', '--to-thread sa nekombinuje s --to, --project, --topic ani --persona');
       if (args.to && (args.project || args.topic || args.persona)) throw new CommsError('USAGE', '--to sa nekombinuje s --project, --topic ani --persona');
       const to = args.to ? parseAddress(args.to) : null;
       if (!args.persona && !args.maintainer && !args.toThread && !to) need('project', 'topic');

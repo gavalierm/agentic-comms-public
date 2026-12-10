@@ -633,7 +633,15 @@ test('register-topic: a holder change needs takeover (409); same holder is idemp
   // Release by a thread that is not the holder: refused; by the holder itself (or with no holder given): cleared.
   await assert.rejects(c.registerTopic({ ...base, holder: 'thr-2', release: true }), (e) => e.status === 409);
   const rel = await c.registerTopic({ ...base, holder: 'thr-1', release: true });
-  assert.deepEqual([rel.topic.holder, rel.topic.holder_mode, rel.topic.holder_machine], [null, null, null]);
+  assert.deepEqual([rel.topic.holder, rel.topic.holder_mode, rel.topic.holder_machine, rel.topic.last_holder], [null, null, null, 'thr-1']);
+  // ttl: 2027-01-10 (report-3d563902) A send to the released topic warns and names the topic its last holder works on now;
+  // the message state says it too (the no-reply bell). An assist there waited unpicked, its sender was told to escalate.
+  await c.registerTopic({ project: 'p', topic: 'next', subject: 'N', holder: 'thr-1' });
+  const free = await c.send({ ...base, level: 'assist', text: 'x' });
+  assert.deepEqual([free.no_holder, free.last_holder, free.last_holder_topics], [true, 'thr-1', ['p/next']]);
+  assert.match(free.warning, /no holder \(released\); its last holder thread thr-1 now holds p\/next/);
+  assert.equal((await c.message(free.id)).no_holder, true);
+  await c.withdraw({ id: free.id });
   await c.registerTopic({ ...base, holder: 'thr-3' });
   assert.equal((await c.registerTopic({ ...base, release: true })).topic.holder, null, 'release without holder clears (current client usage)');
   // Explicit takeover replaces the holder.

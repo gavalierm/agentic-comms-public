@@ -489,6 +489,9 @@ export class Service {
       brain: key.brain, brain_name: brainNameOf(body.brain_name ?? ctx.brain_name) || (base && base.brain === key.brain ? base.brain_name || null : null),
       machine: key.machine, project, topic, subject: subjectOut,
       holder: newHolder,
+      // The thread that held the topic before a release: a send to the free topic names where that thread works now
+      // (report-3d563902, 2026-12-10: an assist waited unpicked on a released topic, its thread worked on another one).
+      last_holder: newHolder ? null : (prevHolder || (base && base.last_holder) || null),
       holder_mode: newHolder ? (holder_mode != null ? holder_mode : (sameHolder ? base.holder_mode : null)) : null,
       // A move to another machine rings the holder there: its machine, unless the registration names the holder's.
       holder_machine: newHolder ? (holder_machine != null ? normalizeMachine(holder_machine) : (source && source.machine !== key.machine ? key.machine : (sameHolder ? base.holder_machine : null))) : null,
@@ -839,7 +842,23 @@ export class Service {
     transition(msg, 'pending', 'send', 'thread', { at: created_at });
     this.beginSend(msg, opId);
     this.afterDelivery(msg);
-    return this.endSend(msg, opId, this.sendResult(msg, { ...(resolved ? { resolved } : {}), ...this.dialogNote(msg) }));
+    const free = this.freeTopicNote(msg);
+    const warning = free ? { warning: `topic ${msg.project}/${msg.topic} has no holder (released)${free.last_holder_topics.length ? `; its last holder thread ${free.last_holder} now holds ${free.last_holder_topics.join(', ')}` : ''}; the message waits for the next thread that claims the topic` } : {};
+    return this.endSend(msg, opId, this.sendResult(msg, { ...(resolved ? { resolved } : {}), ...this.dialogNote(msg), ...(free || {}), ...warning }));
+  }
+
+  /**
+   * A pending message whose topic is open and has no holder (released): nobody picks it up until a thread claims the
+   * topic. `last_holder` and the open topics it holds now (`<project>/<topic>`), so the sender can address the work where
+   * it goes on; null when the topic has a holder, is closed or is unknown (report-3d563902).
+   */
+  freeTopicNote(m) {
+    if (m.status !== 'pending' || !m.project || !m.topic || m.to_thread) return null;
+    const t = this.resolveKey(recipientTopicKey(m));
+    if (!t || t.state === 'closed' || t.holder) return null;
+    const last = t.last_holder || null;
+    const now = last ? this.store.topics().filter((x) => x.holder === last && x.state !== 'closed' && x.visibility !== 'private').sort(byUpdatedDesc).map((x) => `${x.project}/${x.topic}`) : [];
+    return { no_holder: true, last_holder: last, last_holder_topics: now };
   }
 
   /**
@@ -1374,6 +1393,7 @@ export class Service {
       out.held_reason = (m.notice_id && this.store.notice(m.notice_id)?.kind) || 'unregistered-topic';
       out.held_note = 'no thread receives this address (no such topic, or a private one): the message waits for the operator to route it (notice), nobody works on it';
     }
+    Object.assign(out, this.freeTopicNote(m) || {});
     if (this.mayRead(m, this.mailbox(q, ctx), sender)) out.text = m.text;
     return out;
   }

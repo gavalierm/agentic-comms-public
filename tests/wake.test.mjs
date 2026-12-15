@@ -640,6 +640,25 @@ test('a message skipped behind a queued ring is held: it rings once the mark is 
   assert.equal(adapter.calls.length, 2, 'once');
 });
 
+// 2026-12-15: T3 did not answer the status of a thread with 16 703 items within the adapter's timeout; the record of a run
+// the usage limit failed stayed open, and a blocker held behind the queued mark waited for hours.
+test('unknown T3 state: a message held behind a queued ring rings once the open record is older than turnBusyMaxMs', async (t) => {
+  const { client, waker, adapter, clock } = await setup(t, { turnBusyMaxMs: 60 * 60_000, remindAfterMs: 1e12 });
+  await client.turn({ thread: 'thr-1', state: 'open', machine: 'm1' });
+  await client.send({ project: 'p', topic: 't', level: 'blocker', text: 'one', thread_id: 'thr-s' });
+  await client.send({ project: 'p', topic: 't', level: 'blocker', text: 'two', thread_id: 'thr-s2' });
+  assert.equal(await waker.pollOnce(500), 2);
+  assert.equal(adapter.calls.length, 1);
+  assert.equal(Object.values(waker.state.held)[0]?.held_reason, 'queued');
+  clock.t = Date.now() + 30 * 60_000;
+  await waker.pollOnce(50);
+  assert.equal(adapter.calls.length, 1, 'a fresh open record: the queued ring may still run');
+  clock.t = Date.now() + 61 * 60_000;
+  await waker.pollOnce(50);
+  assert.equal(adapter.calls.length, 2, 'the held message rings');
+  assert.deepEqual(waker.state.held, {});
+});
+
 // wake-stale-ring 2026-11-13: a ring queued behind a long run; the operator's prompts steered into that run opened new turn
 // records, the mark was dropped and a second bell queued; at the run's close a third bell went out before the queued turn
 // opened. Both later bells hit mail the first queued turn had picked up ("wake: no new mail", "blocked by hook" in T3).

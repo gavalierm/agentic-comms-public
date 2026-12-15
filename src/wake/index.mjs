@@ -600,7 +600,11 @@ export class Waker {
           if (!t3Seen.has(h)) t3Seen.set(h, await this.t3State(h));
           const t3 = t3Seen.get(h);
           const runChanged = t3.known && t3.running && !!t3.run && !!this.state.queuedRun[h] && t3.run !== this.state.queuedRun[h];
-          if (!(rec && rec.state === 'open' && t3.known && (!t3.running || runChanged))) continue;
+          // Unknown T3 state: the mark waits only while a fresh open record says the thread runs, as a hold of a running
+          // thread (a lost bell is worse). 2026-12-15: `t3 thread show` of a thread with 16 703 items answered in 48 s, after
+          // the adapter's timeout; the record of a run the usage limit failed stayed open, and a blocker was held for hours.
+          const free = t3.known ? !t3.running || runChanged : !turnFresh(rec, this.now(), this.opts.turnBusyMaxMs);
+          if (!(rec && rec.state === 'open' && free)) continue;
           this.state.unqueue(h);
         }
         const idle = this.state.idle[h];

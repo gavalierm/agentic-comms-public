@@ -20,7 +20,9 @@ async function setup(t, opts = {}) {
   const client = makeClient(inst);
   await client.registerTopic({ project: 'p', topic: 't', subject: 'S', holder: 'thr-1' });
   const calls = [];
-  const adapter = { name: 'fake', command: ['fake'], ring: async (holder, text) => { calls.push({ holder, text }); return { ok: true }; } };
+  const t3 = { status: null };
+  const adapter = { name: 'fake', command: ['fake'], ring: async (holder, text) => { calls.push({ holder, text }); return { ok: true }; },
+    ...(opts.t3Status ? { status: async () => ({ ok: true, running: false, archived: false, status: t3.status, run: null }) } : {}) };
   const logs = [];
   const clock = { now: Date.now() };
   const waker = new Waker({
@@ -29,7 +31,7 @@ async function setup(t, opts = {}) {
     remindEveryMs: 0, remindAfterMs: 30 * MIN, remindMax: 2, ...opts,
   });
   await waker.initCursor();
-  return { client, waker, calls, logs, clock };
+  return { client, waker, calls, logs, clock, t3 };
 }
 
 test('a message still pending rings again after remindAfterMs, at most remindMax times, then one operator notice; picked: no ring', async (t) => {
@@ -92,4 +94,23 @@ test('a reply to a thread is reminded to that thread; a message older than remin
   clock.now += 10 * MIN;
   await waker.pollOnce(50);
   assert.equal((await client.notices()).notices.filter((n) => n.kind === 'unpicked').length, 0, 'an acked summary is not made again');
+});
+
+// Operator 2026-12-15: the account's weekly limit failed every run until 11:00; the 3 reminders were spent before it and
+// the update order to doma-pc was never rung after the reset.
+test('a ring after a run the provider failed does not count toward remindMax: the message rings until the thread works', async (t) => {
+  const { client, waker, calls, clock, t3 } = await setup(t, { t3Status: true });
+  const m = await client.send({ project: 'p', topic: 't', level: 'assist', text: 'update?', thread_id: 'thr-a' });
+  await waker.pollOnce(300);
+  assert.equal(calls.length, 1, 'the first ring');
+  t3.status = 'failed';
+  for (let i = 0; i < 4; i++) { clock.now += 31 * MIN; await waker.pollOnce(50); }
+  assert.equal(calls.length, 5, 'every reminder rings while the runs fail');
+  assert.equal((await client.notices()).notices.filter((n) => n.kind === 'unpicked').length, 0, 'no unpicked notice yet');
+  t3.status = 'completed';
+  for (let i = 0; i < 3; i++) { clock.now += 31 * MIN; await waker.pollOnce(50); }
+  assert.equal(calls.length, 7, 'a working thread: remindMax counted rings, then the notice');
+  const notices = (await client.notices()).notices.filter((n) => n.kind === 'unpicked');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].message_id, m.id);
 });

@@ -484,7 +484,7 @@ export class Waker {
     try { st = await this.adapter.status(String(thread)); } catch (e) { st = { ok: false, error: e.message }; }
     if (st && st.ok) {
       if (st.archived) return { known: true, running: false, gone: true, run: null, why: `Thread ${thread} is archived (T3 status)` };
-      return { known: true, running: !!st.running, gone: false, run: st.run ?? null };
+      return { known: true, running: !!st.running, gone: false, run: st.run ?? null, failed: !st.running && st.status === 'failed' };
     }
     const err = String((st && st.error) || '');
     if (PERMANENT_RING_FAILURE.test(err)) return { known: true, running: false, gone: true, run: null, why: err.replace(/\s+/g, ' ').trim() };
@@ -1051,7 +1051,8 @@ export class Waker {
   /**
    * Reminder: a message still pending after `remindAfterMs` rings its recipient again through handle() (the same checks
    * as its first ring: picked, busy, discussion, hourly limit, archived → undelivered, other machine), at most `remindMax`
-   * rings, then one operator notice; a message older than `remindMaxAgeMs` gets no ring, only one summary notice of all
+   * rings (a ring after a run the provider failed does not count), then one operator notice; a message older than
+   * `remindMaxAgeMs` gets no ring, only one summary notice of all
    * such messages. Cause (operator 2026-11-17, critical): a ring above the hourly limit, an event older than
    * `maxEventAgeMs` (wake down) or a bell turn that could not read the mail left messages unread for days, and nobody
    * rang again. Returns the number rung. An older service without `/unpicked` (404) turns it off until a restart.
@@ -1099,8 +1100,13 @@ export class Waker {
         }
         continue;
       }
+      // The thread's last run failed at the provider (T3 status failed, no run: a usage limit until its reset, an outage):
+      // the ring before reached no working thread, so this one does not count toward remindMax; the message rings every
+      // remindAfterMs until picked or older than remindMaxAgeMs (operator 2026-12-15: an update order spent its 3 reminders
+      // while the account's weekly limit lasted until 11:00, and nothing rang after the reset).
+      const refused = (await this.t3State(ev.holder)).failed === true;
       const res = await this.handle({ ...ev, created_at: new Date(now).toISOString(), released: true, reminder: true });
-      this.state.reminded[ev.message_id] = { count: r.count + (res.action === 'rang' ? 1 : 0), at: now };
+      this.state.reminded[ev.message_id] = { count: r.count + (res.action === 'rang' && !refused ? 1 : 0), at: now };
       if (res.action === 'rang') { rang += 1; this.log(`remind ${ev.message_id}: ${r.count + 1}. pripomienka → ${ev.holder}`); }
     }
     if (old.length) {

@@ -1,1 +1,2 @@
-* text eol=lf
+# text=auto: git finds a binary file by its content and keeps its bytes; text files stay LF.
+* text=auto eol=lf

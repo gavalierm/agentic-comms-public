@@ -60,11 +60,13 @@ export async function acquireWakeLock(stateDir, { log = () => {}, signal = null,
 /**
  * Wake of this state dir for other callers (client `count`, comms-public#4): null when wake never ran here
  * (no wake-state.json), else { running, pid, heartbeat_at }. The lock file is removed on a clean stop, so a missing
- * lock next to an existing state file means "stopped".
+ * lock next to an existing state file means "stopped". `error`: it runs but can ring nobody (Waker.adapterMissing).
  */
 export function wakeStatus(stateDir) {
   if (!stateDir || !fs.existsSync(path.join(stateDir, 'wake-state.json'))) return null;
   const lock = readWakeLock(stateDir);
   const running = lockHeld(lock, { pid: -1 });
-  return { running, pid: running ? lock.pid : null, heartbeat_at: running ? lock.heartbeat_at : null };
+  let error = null;
+  if (running) try { error = JSON.parse(fs.readFileSync(path.join(stateDir, 'wake-state.json'), 'utf8')).adapter_missing || null; } catch { /* being replaced: the next call reads it */ }
+  return { running, pid: running ? lock.pid : null, heartbeat_at: running ? lock.heartbeat_at : null, ...(error ? { error } : {}) };
 }

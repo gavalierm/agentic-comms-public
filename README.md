@@ -241,7 +241,7 @@ Uzavretá téma (`register-topic --close`, robí ju `done --topic`): nová sprá
 
 ### Spustenie pre laika
 
-Modul musí bežať **na stroji, kde je T3 (`t3` CLI)**, lebo volá `t3 thread send <vlákno> "<šablóna>"`. Overte: `t3 thread send --help`. Windows: T3 dáva CLI ako `%USERPROFILE%\.t3\bin\t3.cmd` a nepridá ho do PATH; budenie ho od v0.4.3 nájde samo (`T3CODE_CLI_PATH`, potom tento súbor) a spustí cez `cmd.exe`, `command` vo `wake.json` netreba meniť. Ručné overenie: `& "$env:USERPROFILE\.t3\bin\t3.cmd" thread send --help`.
+Modul musí bežať **na stroji, kde je T3 (`t3` CLI)**, lebo volá `t3 thread send <vlákno> "<šablóna>"`. Overte: `t3 thread send --help`. T3 dáva CLI ako `~/.t3/bin/t3` (Windows `%USERPROFILE%\.t3\bin\t3.cmd`) a nepridá ho do PATH; budenie ho nájde samo (mimo Windowsu najprv PATH, potom `T3CODE_CLI_PATH` a tento súbor; `.cmd` spustí cez `cmd.exe`), `command` vo `wake.json` netreba meniť. Keď CLI na stroji nie je, `install` nič nezaregistruje a skončí chybou; bežiace budenie to raz zapíše do logu, `status` aj `comms count` to vrátia v poli `error` a zvonenie čaká, kým sa CLI objaví. Pokračovanie, ktoré malo zazvoniť pred viac ako 7 dňami, potom už nezvoní: operátor dostane jeden oznam `turn-stalled`. Ručné overenie: `& "$env:USERPROFILE\.t3\bin\t3.cmd" thread send --help`.
 
 **Lokálne (Linux, macOS, Windows), pošta na tom istom stroji:**
 
@@ -269,14 +269,14 @@ Služba spúšťa `wake run` s rovnakými voľbami ako `install` (bez `--instanc
 | macOS | LaunchAgent `~/Library/LaunchAgents/com.agentic-comms.wake.<inštancia>.plist` (`RunAtLoad`, `KeepAlive`), `launchctl bootstrap` | `<base>/wake-<inštancia>.log` |
 | Windows | úloha Plánovača `agentic-wake-<inštancia>`: pri prihlásení, bez okna (`conhost --headless`), bez časového limitu, jedna inštancia; slučka `<base>\wake-loop-<inštancia>.cmd` | `<base>\wake-<inštancia>.log` |
 
-`<base>` je priečinok inštancií: `%LOCALAPPDATA%\comms` (Windows), `~/Library/Application Support/comms` (macOS), alebo `COMMS_BASE_DIR`. `PATH` služby je `PATH` príkazu `install`, preto ho spúšťajte v termináli, kde funguje `t3` (Windows: `t3.cmd` nájde budenie samo).
+`<base>` je priečinok inštancií: `%LOCALAPPDATA%\comms` (Windows), `~/Library/Application Support/comms` (macOS), alebo `COMMS_BASE_DIR`. `PATH` služby je `PATH` príkazu `install`; T3 CLI mimo PATH nájde budenie samo (`~/.t3/bin`).
 
 - **Linux:** bez bežiaceho používateľského systemd (napr. bez prihlásenia, chýba `XDG_RUNTIME_DIR`) `install` skončí chybou a nič nezapíše. Na serveri, kde sa nikto neprihlasuje, najprv `loginctl enable-linger`, inak služba skončí s odhlásením. Ručne napísanú službu budenia z návodu do v0.4.5 najprv vypnite (`systemctl --user disable --now <služba budenia>` a zmažte jej `.service`), inak bežia dve (druhá čaká na zámok).
 - **Windows:** `install` pred registráciou zastaví úlohu tejto inštancie, jej slučku a bežiace budenie (pid zo zámku); ručne založenú úlohu `agentic-wake` so slučkou `wake-loop.cmd` z návodu do v0.4.5 zastaví a odregistruje tiež. Súbor `wake-loop.cmd` a starý `wake.log` môžete potom zmazať. `Stop-ScheduledTask` sám nestačí (ukončí iba `conhost.exe`, slučka `cmd.exe` spustí `node` znova); na zastavenie použite `install --remove`, na reštart `install`.
 
 Pod systemd (`INVOCATION_ID`) reštartuje budenie po samoreštarte `Restart=always`, pod launchd a Plánovačom dozorný proces `wake run`; slučka na Windowse je poistka pri páde `node` a pri zmene samotného dozoru. Vo Windowse beží jedna reťaz `conhost → cmd → node → node` (dozor a budenie) a `status` ukazuje jeden `running`.
 
-Stavový riadok session workflow ukáže `wake: off`, keď budenie na stroji už bežalo (`wake-state.json` existuje) a teraz nebeží; `comms count` to vracia v poli `wake` (`running`, `pid`, `heartbeat_at`), rovnako `comms obligations` (ten stavový riadok workflow 1.8.0 číta namiesto `count`), na stroji, kde budenie nikdy nebežalo, pole chýba.
+Stavový riadok session workflow ukáže `wake: off`, keď budenie na stroji už bežalo (`wake-state.json` existuje) a teraz nebeží, alebo beží bez T3 CLI (`error`); `comms count` to vracia v poli `wake` (`running`, `pid`, `heartbeat_at`, `error`), rovnako `comms obligations` (ten stavový riadok workflow 1.8.0 číta namiesto `count`), na stroji, kde budenie nikdy nebežalo, pole chýba.
 
 **Pošta na inom stroji (T3 lokálne):** `node bin/wake.mjs run --url https://posta.example/ --key <kľúč> --instance-id <id>` (alebo rovnaký `--config` JSON ako klient). Pri `--url` je kľúč povinný a modul poštu nespúšťa.
 
@@ -284,7 +284,7 @@ Stavový riadok session workflow ukáže `wake: off`, keď budenie na stroji už
 
 Na jednej inštancii beží vždy jedno budenie (od v0.4.3): druhé `wake run` vypíše `budenie tejto inštancie už beží (pid …); čakám, kým skončí` a prevezme prácu až po skončení prvého. Či budenie beží: `node bin\wake.mjs status --instance pilot`, pole `running` (pid a posledný heartbeat, obnovuje sa každých 30 s), `null` = nebeží.
 
-Budenie beží bez okna: stav overíte `wake.mjs status` (pole `running`), výpis je v `%LOCALAPPDATA%\comms\wake-<inštancia>.log`. Zlyhaný zvonček (napr. presunutý T3) je iba v logu.
+Budenie beží bez okna: stav overíte `wake.mjs status` (pole `running`), výpis je v `%LOCALAPPDATA%\comms\wake-<inštancia>.log`. Zlyhaný zvonček je v logu; chýbajúce T3 CLI ukáže `status` v poli `error`.
 
 **Odinštalovanie na Windowse** (čo inštalácia necháva mimo repozitárov):
 

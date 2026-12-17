@@ -88,8 +88,12 @@ export const DEFAULTS = {
   // pending after remindAfterMs ring their recipient again, at most remindMax times each (then one operator notice);
   // older than remindMaxAgeMs: one summary notice, no ring days later.
   remindEveryMs: 5 * 60_000, remindAfterMs: 30 * 60_000, remindMax: 3, remindMaxAgeMs: 48 * 60 * 60_000,
-  // A continuation or timer ring that failed is tried again after this long (not in every 5 s round while T3 is down).
+  // A continuation or timer ring that failed, or whose thread state T3 did not give, is tried again after this long (not
+  // in every 5 s round while T3 is down).
   continueRetryMs: 60_000,
+  // A continuation or timer due longer ago gets one notice and no ring: a machine whose wake did not ring for weeks would
+  // start every old thread at once when it rings again (report-d9881d5c). Longer than a machine off over a long weekend.
+  continueMaxAgeMs: 7 * 24 * 60 * 60_000,
 };
 
 /** The run of a turn record: `run_at` (kept across prompts steered into a running turn), else `opened_at` (older mail). */
@@ -234,6 +238,8 @@ export class WakeState {
     this.jobs = d.jobs || {};
     // message id → { count, at, noticed }: the reminder rings of a message still pending (Waker.remindOnce).
     this.reminded = d.reminded || {};
+    // Why the adapter cannot ring (its CLI is not on this machine), else null: the session status line shows it.
+    this.adapter_missing = d.adapter_missing || null;
     this.updated_at = d.updated_at || null;
   }
 
@@ -271,7 +277,7 @@ export class WakeState {
 
   save() {
     this.updated_at = nowIso();
-    if (this.file) writeJson(this.file, { cursor: this.cursor, rings: this.rings, last: this.last, keepalive: this.keepalive, continued: this.continued, queued: this.queued, queued_run: this.queuedRun, idle: this.idle, held: this.held, jobs: this.jobs, reminded: this.reminded, updated_at: this.updated_at });
+    if (this.file) writeJson(this.file, { cursor: this.cursor, rings: this.rings, last: this.last, keepalive: this.keepalive, continued: this.continued, queued: this.queued, queued_run: this.queuedRun, idle: this.idle, held: this.held, jobs: this.jobs, reminded: this.reminded, adapter_missing: this.adapter_missing, updated_at: this.updated_at });
   }
 }
 
@@ -472,6 +478,21 @@ export class Waker {
       }
     }
     return { action: 'rang', ok: !!(result && result.ok), holder: String(ev.holder), text, result };
+  }
+
+  /**
+   * Why the adapter cannot ring now, else null. A change is logged once and kept in the state file (wakeStatus): the
+   * wake of a Mac ran for 5 weeks without the T3 CLI, said so only in thousands of log lines, and its status showed a
+   * running process (report-d9881d5c). The rounds (due waits, continuation, keepalive) wait meanwhile.
+   */
+  adapterMissing() {
+    const why = this.adapter?.missing?.() ?? null;
+    if (why !== this.state.adapter_missing) {
+      this.log(why ? `adaptér ${this.adapter.name}: ${why}; nikto sa nezobudí, kým tam nebude` : `adaptér ${this.adapter?.name ?? '-'}: príkaz je dostupný, zvonenie pokračuje`);
+      this.state.adapter_missing = why;
+      this.state.save();
+    }
+    return why;
   }
 
   /**
@@ -677,7 +698,7 @@ export class Waker {
    * archived or gone) is confirmed: no later turn will come. Returns one result per due item.
    */
   async dueOnce() {
-    if (!this.adapter) return [];
+    if (!this.adapter || this.adapterMissing()) return [];
     const { due = [] } = await this.client.due();
     if (!due.length) return [];
     const now = this.now();
@@ -762,7 +783,7 @@ export class Waker {
   // --- keepalive ----------------------------------------------------------------------
   /** One keepalive round over the open turns; returns one result per turn. */
   async keepaliveOnce(signal) {
-    if (!this.keepaliveSince) return [];
+    if (!this.keepaliveSince || this.adapterMissing()) return [];
     const since = await this.keepaliveSince();
     if (since == null) {
       if (this.lastSince !== null) this.log('keepalive: čas štartu T3 neznámy; kolo preskočené');
@@ -856,7 +877,7 @@ export class Waker {
    * A turn closed with `resume_at` (the thread's timer, P-061) is rung at that time, also with the same step again.
    */
   async continueOnce(signal) {
-    if (!this.adapter) return [];
+    if (!this.adapter || this.adapterMissing()) return [];
     const { turns } = await this.kaClient.turns(false);
     const out = [];
     for (const turn of turns) {
@@ -882,26 +903,24 @@ export class Waker {
     // P-061 timer: a turn closed with resume_at is rung at that time (a deferral), else after continueDelayMs.
     const due = turn.resume_at ? Date.parse(turn.resume_at) : Date.parse(turn.closed_at) + this.opts.continueDelayMs;
     if (now < due) return res('skipped', 'delay');
-    if (typeof this.adapter.status === 'function') {
-      const st = await this.adapter.status(turn.thread);
-      if (!st || !st.ok) return res('skipped', 'status-unknown');
-      if (st.running) return res('skipped', 'running');
-    }
-    // A timer is a deliberate deferral: it rings even with the same step (the work goes on, P-061).
-    if (!turn.resume_at && prev && prev.next === turn.next) {
-      const where = turn.project && turn.topic ? `${turn.project}/${turn.topic}` : `vlákno ${turn.thread}`;
-      // The notice first, then the record that it was made: recorded first, a failed notice was never tried again.
-      const made = await this.notice({
-        kind: 'turn-stalled', title: `Vlákno stojí s ďalším krokom: ${where}`,
-        thread: turn.thread, project: turn.project || null, topic: turn.topic || null,
-        detail: `Po zobudení na pokračovanie skončilo vlákno ${turn.thread} znova s rovnakým ďalším krokom: „${turn.next}“.`,
-      }, this.kaClient);
+    const where = turn.project && turn.topic ? `${turn.project}/${turn.topic}` : `vlákno ${turn.thread}`;
+    // The notice first, then the record that it was made: recorded first, a failed notice was never tried again.
+    const stalled = async (title, detail) => {
+      const made = await this.notice({ kind: 'turn-stalled', title: `${title}: ${where}`, thread: turn.thread, project: turn.project || null, topic: turn.topic || null, detail }, this.kaClient);
       if (!made) return res('failed', 'notice');
-      this.state.continued[turn.thread] = { ...prev, closed_at: turn.closed_at, stalled: true };
+      this.state.continued[turn.thread] = { ...prev, next: turn.next, closed_at: turn.closed_at, stalled: true };
       this.state.save();
       this.stats.continue_stalled += 1;
       return res('notified', 'stalled');
+    };
+    if (now - due > this.opts.continueMaxAgeMs) return stalled('Vlákno nepokračovalo', `Pokračovanie vlákna ${turn.thread} malo zazvoniť ${new Date(due).toISOString()} a nezazvonilo; po ${Math.round(this.opts.continueMaxAgeMs / HOUR / 24)} dňoch sa už nezvoní. Ďalší krok: „${turn.next}“.`);
+    if (typeof this.adapter.status === 'function') {
+      const st = await this.adapter.status(turn.thread);
+      if (!st || !st.ok) { this.continueFailed[turn.thread] = { closed_at: turn.closed_at, at: now }; return res('skipped', 'status-unknown'); }
+      if (st.running) return res('skipped', 'running');
     }
+    // A timer is a deliberate deferral: it rings even with the same step (the work goes on, P-061).
+    if (!turn.resume_at && prev && prev.next === turn.next) return stalled('Vlákno stojí s ďalším krokom', `Po zobudení na pokračovanie skončilo vlákno ${turn.thread} znova s rovnakým ďalším krokom: „${turn.next}“.`);
     // The ring first, then its record. Recorded before the ring, a ring that failed once (T3 restart, the adapter's
     // time limit) or a wake stopped during it read as done: the continuation and the thread's timer never rang, and
     // the next same step was reported as a stall after a ring that never came (audit 2026-11-22, M17). A stop
@@ -1108,7 +1127,7 @@ export class Waker {
       // the ring before reached no working thread, so this one does not count toward remindMax; the message rings every
       // remindAfterMs until picked or older than remindMaxAgeMs (operator 2026-12-15: an update order spent its 3 reminders
       // while the account's weekly limit lasted until 11:00, and nothing rang after the reset).
-      const refused = (await this.t3State(ev.holder)).failed === true;
+      const refused = !!this.adapterMissing() || (await this.t3State(ev.holder)).failed === true;
       const res = await this.handle({ ...ev, created_at: new Date(now).toISOString(), released: true, reminder: true });
       this.state.reminded[ev.message_id] = { count: r.count + (res.action === 'rang' && !refused ? 1 : 0), at: now };
       if (res.action === 'rang') { rang += 1; this.log(`remind ${ev.message_id}: ${r.count + 1}. pripomienka → ${ev.holder}`); }

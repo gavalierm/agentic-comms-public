@@ -10,9 +10,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { makeInstance, startInstance, makeClient, addKey, cleanup, sleep, tmpDir } from './helpers.mjs';
 import { Waker, WAKE_TEMPLATE, KEEPALIVE_TEMPLATE, CONTINUE_TEMPLATE, NO_REPLY_TEMPLATE, UNDELIVERED_TEMPLATE, RECIPIENT_CLOSED_TEMPLATE, WAKE_TYPES, wakeText, sentText, dueText, pairKey, pairLimit, resolveWakeConfig, readSince } from '../src/wake/index.mjs';
-import { acquireWakeLock, readWakeLock, lockHeld, lockFile } from '../src/wake/lock.mjs';
+import { acquireWakeLock, readWakeLock, lockHeld, lockFile, wakeStatus } from '../src/wake/lock.mjs';
 import { parseTimestamp, parseDuration, TURN_BUSY_MAX_MS } from '../src/common/util.mjs';
-import { createT3Adapter, parseCommand, platformCommand } from '../src/adapters/t3/index.mjs';
+import { createT3Adapter, parseCommand, platformCommand, commandMissing } from '../src/adapters/t3/index.mjs';
 
 const FAKE_T3 = fileURLToPath(new URL('./fixtures/fake-t3.mjs', import.meta.url));
 const WAKE_BIN = fileURLToPath(new URL('../bin/wake.mjs', import.meta.url));
@@ -377,10 +377,16 @@ test('adapter t3 runs the configured command with <threadId> <text>; failure is 
 
 // Windows fixes reported from another machine (comms-public #1, #2): the T3 CLI is a .cmd outside PATH, and a restart of
 // the scheduled task left a second wake running.
-test('platformCommand: argv unchanged off Windows; on win32 t3 resolves to t3.cmd and runs through cmd.exe, quoted', () => {
+test('platformCommand: a bare t3 off Windows comes from PATH, else from ~/.t3/bin; on win32 t3 resolves to t3.cmd and runs through cmd.exe, quoted', () => {
   const argv = ['t3', 'thread', 'send', 'th-1', 'you have mail in topic app/fix'];
-  assert.deepEqual(platformCommand(argv, { platform: 'linux' }), { file: 't3', args: argv.slice(1), verbatim: false });
-  assert.deepEqual(platformCommand(argv, { platform: 'darwin' }).file, 't3');
+  // report-d9881d5c: the LaunchAgent of a Mac had no ~/.t3/bin in PATH and rang nobody for 5 weeks.
+  const mac = { env: { HOME: '/srv/u', PATH: '/usr/bin:/opt/bin' }, platform: 'darwin' };
+  const only = (f) => ({ ...mac, exists: (x) => x === f });
+  assert.deepEqual(platformCommand(argv, only('/opt/bin/t3')), { file: 't3', args: argv.slice(1), verbatim: false });
+  assert.deepEqual(platformCommand(argv, only('/srv/u/.t3/bin/t3')), { file: '/srv/u/.t3/bin/t3', args: argv.slice(1), verbatim: false });
+  assert.equal(commandMissing(argv, only('/srv/u/.t3/bin/t3')), null);
+  assert.match(commandMissing(argv, only('/elsewhere/t3')), /nie je v PATH ani v ~\/\.t3\/bin/);
+  assert.match(commandMissing(['/gone/t3', 'send'], only('/opt/bin/t3')), /\/gone\/t3 neexistuje/);
   const cli = 'C:\\Users\\u x\\.t3\\bin\\t3.cmd';
   const env = { USERPROFILE: 'C:\\Users\\u x', ComSpec: 'C:\\Windows\\system32\\cmd.exe' };
   const w = platformCommand(argv, { platform: 'win32', env, exists: (f) => f === cli });
@@ -1023,6 +1029,32 @@ test('timer: a turn closed with resume_at is rung at that time, also with the sa
   assert.equal(adapter.calls.length, 2);
   assert.equal((await client.notices()).notices.filter((n) => n.kind === 'turn-stalled').length, 0);
   await assert.rejects(client.turn({ thread: 'thr-1', state: 'closed', next: 'x', resume_at: 'soon' }), /resume_at/);
+});
+
+// report-d9881d5c (2026-12-17): the wake of a Mac ran for 5 weeks without the T3 CLI and nothing but its log said so; when
+// it rings again, the continuations of weeks ago must not start every old thread at once.
+test('no CLI: nothing is tried, the status carries the reason; back again, a continuation older than a week is one notice, a newer one rings', async (t) => {
+  const { client, waker, adapter, clock, stateDir } = await kaSetup(t);
+  for (const [thread, next] of [['thr-old', 'old step'], ['thr-new', 'new step']]) {
+    await client.turn({ thread, state: 'open', machine: 'm1', project: 'p', topic: 't' });
+    await client.turn({ thread, state: 'closed', next, ...(thread === 'thr-new' ? { resume_at: new Date(Date.now() + 6 * 24 * 3600_000).toISOString() } : {}) });
+  }
+  clock.t = Date.now() + 8 * 24 * 3600_000;
+  let why = 'T3 CLI chýba';
+  adapter.missing = () => why;
+  assert.deepEqual(await waker.continueOnce(), []);
+  assert.deepEqual(await waker.dueOnce(), []);
+  const now = new Date().toISOString();
+  fs.writeFileSync(lockFile(stateDir), JSON.stringify({ pid: process.pid, started_at: now, heartbeat_at: now }));
+  assert.equal(wakeStatus(stateDir).error, why);
+  why = null;
+  await waker.continueOnce();
+  await waker.continueOnce();
+  assert.deepEqual(adapter.calls, [{ holder: 'thr-new', text: CONTINUE_TEMPLATE }]);
+  const told = (await client.notices()).notices;
+  assert.deepEqual(told.map((n) => n.kind), ['turn-stalled']);
+  assert.match(told[0].detail, /thr-old .*old step/);
+  assert.equal(wakeStatus(stateDir).error, undefined);
 });
 
 test('code answer `otázka` (recipient waits for the operator): no ring at the deadline; the sender is rung with `no reply <id>` once, after 60 h (4 h × 15)', async (t) => {

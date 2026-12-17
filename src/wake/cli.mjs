@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { acquireWakeLock, readWakeLock, lockHeld } from './lock.mjs';
 import { installPlan, formatPlan, applyPlan } from './install.mjs';
 import { baseDir } from '../common/paths.mjs';
+import { commandMissing, parseCommand } from '../adapters/t3/index.mjs';
 import { resolveWakeConfig, createWaker, WakeState, WAKE_TEMPLATE, KEEPALIVE_TEMPLATE } from './index.mjs';
 
 const USAGE = `Použitie: wake <príkaz> [voľby]
@@ -92,7 +93,9 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
         const lock = readWakeLock(cfg.stateDir);
         const running = lockHeld(lock, { pid: -1 }) ? { pid: lock.pid, started_at: lock.started_at, heartbeat_at: lock.heartbeat_at } : null;
         const jobs = Object.fromEntries(cfg.jobs.map((j) => [j.name, { command: j.command, interval_ms: j.interval_ms, last: st.jobs[j.name] || null }]));
-        stdout.write(JSON.stringify({ running, state_file: cfg.stateFile, cursor: st.cursor, updated_at: st.updated_at, rings_last_hour: rings, keepalive_attempts_last_hour: keepalive, adapter: cfg.adapter, command: cfg.command, keepalive_since_command: cfg.keepaliveSinceCommand, jobs }, null, 2) + '\n');
+        // The PATH of the running wake may differ from the one of this command: its own word counts.
+        const problem = running ? st.adapter_missing : cfg.adapter === 't3' ? commandMissing(parseCommand(cfg.command)) : null;
+        stdout.write(JSON.stringify({ running, ...(problem ? { error: `${problem}: nikto sa nezobudí` } : {}), state_file: cfg.stateFile, cursor: st.cursor, updated_at: st.updated_at, rings_last_hour: rings, keepalive_attempts_last_hour: keepalive, adapter: cfg.adapter, command: cfg.command, keepalive_since_command: cfg.keepaliveSinceCommand, jobs }, null, 2) + '\n');
         return 0;
       }
       case 'run': {
@@ -139,6 +142,9 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
           home: os.homedir(), base: baseDir(), env: process.env, uid: process.getuid?.() ?? 0,
         });
         if (args.print) { stdout.write(formatPlan(plan)); return 0; }
+        // The service does not get T3CODE_CLI_PATH of the thread that installs it. A wake without the CLI rings nobody.
+        const missing = args.remove || cfg.adapter !== 't3' ? null : commandMissing(parseCommand(cfg.command), { env: { ...process.env, T3CODE_CLI_PATH: '' } });
+        if (missing) throw new CommsError('NO_CLI', `${missing}: budenie by nikoho nezobudilo, nič sa nezaregistrovalo; nainštalujte T3 alebo zadajte --command "<cesta k t3> thread send" a --status-command "<cesta k t3> thread show --json"`);
         const res = applyPlan(plan, { stopWake: () => stopRunningWake(cfg.stateDir, log) });
         stdout.write(JSON.stringify({ [args.remove ? 'removed' : 'installed']: res.ok, platform: plan.platform, files: res.ok ? plan.files.map((f) => f.path) : [], removed_files: res.ok ? plan.remove : [], notes: plan.notes, errors: res.errors }, null, 2) + '\n');
         return res.ok ? 0 : 1;

@@ -32,22 +32,36 @@ export function parseCommand(command) {
 }
 
 /**
- * Windows (issue comms-public#2): T3 installs its CLI as `%USERPROFILE%\\.t3\\bin\\t3.cmd` and does not add it to PATH
- * (threads get only T3CODE_CLI_PATH); Node finds no `.cmd` without a shell (ENOENT) and refuses to spawn `.cmd`/`.bat`
- * without one (EINVAL, CVE-2024-27980). On win32 a bare `t3` resolves to T3CODE_CLI_PATH or that file, and a `.cmd`/`.bat`
- * runs through `cmd.exe /d /s /c` with every argument quoted; an argument cmd could expand (`"`, `%`, a line break) is
- * refused. Other platforms get argv unchanged.
+ * The file a bare `t3` runs, null when there is none. T3 installs its CLI as `~/.t3/bin/t3` (Windows `t3.cmd`) and does
+ * not add it to PATH (threads get only T3CODE_CLI_PATH): the LaunchAgent of a Mac got the PATH of `install` without that
+ * folder and rang nobody for 5 weeks (report-d9881d5c). PATH first outside Windows, where Node finds no `.cmd` in it.
+ */
+function findT3({ platform, env, exists }) {
+  const win = platform === 'win32';
+  const p = win ? path.win32 : path.posix;
+  const inPath = (name) => String(env.PATH || env.Path || '').split(win ? ';' : ':').some((d) => d && exists(p.join(d, name)));
+  if (!win && inPath('t3')) return 't3';
+  const home = (win && env.USERPROFILE) || env.HOME || '';
+  return [env.T3CODE_CLI_PATH, home && p.join(home, '.t3', 'bin', win ? 't3.cmd' : 't3')].find((f) => f && exists(f))
+    || (win && inPath('t3.exe') ? 't3' : null);
+}
+
+/** Why the program of `argv` cannot run on this machine (no bare `t3`, a path that is not there), else null. */
+export function commandMissing(argv, { platform = process.platform, env = process.env, exists = fs.existsSync } = {}) {
+  const file = argv[0];
+  if (file === 't3') return findT3({ platform, env, exists }) ? null : 'T3 CLI (t3) nie je v PATH ani v ~/.t3/bin';
+  return /[\\/]/.test(file) && !exists(file) ? `príkaz ${file} neexistuje` : null;
+}
+
+/**
+ * Windows (issue comms-public#2): Node finds no `.cmd` without a shell (ENOENT) and refuses to spawn `.cmd`/`.bat`
+ * without one (EINVAL, CVE-2024-27980): it runs through `cmd.exe /d /s /c` with every argument quoted; an argument cmd
+ * could expand (`"`, `%`, a line break) is refused. A bare `t3` resolves by findT3 on every platform.
  * @returns {{ file: string, args: string[], verbatim: boolean } | { error: string }}
  */
 export function platformCommand(argv, { platform = process.platform, env = process.env, exists = fs.existsSync } = {}) {
-  if (platform !== 'win32') return { file: argv[0], args: argv.slice(1), verbatim: false };
-  let file = argv[0];
-  if (file === 't3') {
-    const home = env.USERPROFILE || env.HOME || '';
-    const found = [env.T3CODE_CLI_PATH, home && path.win32.join(home, '.t3', 'bin', 't3.cmd')].find((f) => f && exists(f));
-    if (found) file = found;
-  }
-  if (!/\.(cmd|bat)$/i.test(file)) return { file, args: argv.slice(1), verbatim: false };
+  const file = (argv[0] === 't3' && findT3({ platform, env, exists })) || argv[0];
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(file)) return { file, args: argv.slice(1), verbatim: false };
   const all = [file, ...argv.slice(1)];
   const bad = all.find((a) => /["%\r\n]/.test(a));
   if (bad !== undefined) return { error: `argument pre ${path.win32.basename(file)} obsahuje znak, ktorý cmd.exe rozvinie: ${JSON.stringify(bad).slice(0, 80)}` };
@@ -91,6 +105,8 @@ export function createT3Adapter({ command = DEFAULT_T3_COMMAND, statusCommand = 
     name: 't3',
     command: argv,
     statusCommand: statusArgv,
+    /** Why no ring can go out on this machine now (the CLI is not there), else null: a look at the disk, nothing runs. */
+    missing: () => commandMissing(argv, { env }),
     /** Resolves { ok, code, stdout, stderr }; never throws. */
     ring(threadId, text) {
       const sent = send(threadId, text);

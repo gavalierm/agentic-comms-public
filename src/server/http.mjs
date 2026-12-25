@@ -4,7 +4,7 @@
 // Every API request carries X-Comms-Model: 3 (mail model 3); another or no value is 426 (I10).
 // Model 3: X-Comms-Brain, X-Comms-Brain-Name and X-Comms-Machine name the caller's brain and machine (the request context);
 // a mailbox query's `brain` and `machine` parameters override them.
-import { HttpError, normalizeMachine } from '../common/util.mjs';
+import { HttpError, normalizeMachine, foldNames } from '../common/util.mjs';
 import { renderPage, renderError } from './page.mjs';
 import { MAIL_MODEL, MODEL_MISMATCH_TEXT } from './lifecycle.mjs';
 
@@ -19,7 +19,7 @@ export function createHandler(service, store) {
       if (url.pathname === '/health' && req.method === 'GET') return sendJson(res, 200, service.health());
 
       // Body is read before authentication so that HTML forms may carry the key.
-      body = req.method === 'POST' ? await readBody(req) : null;
+      body = req.method === 'POST' ? foldNames(await readBody(req)) : null;
       // The operator's page (GET / and its form posts) is not an API client; everything else is refused before anything is
       // written (also the client record) when it speaks another model.
       const isPage = (url.pathname === '/' && req.method === 'GET') || (body && body.__form === true);
@@ -64,7 +64,7 @@ export function createHandler(service, store) {
         case 'GET /obligations': {
           const p = url.searchParams;
           if (p.get('due') === '1') return sendJson(res, 200, service.due(sender));
-          return sendJson(res, 200, service.obligations({ thread: p.get('thread'), topics: p.get('topics'), project: p.get('project'), persona: p.get('persona'), brain: p.get('brain'), machine: p.get('machine'), since: p.get('since') }, ctx));
+          return sendJson(res, 200, service.obligations(foldNames({ thread: p.get('thread'), topics: p.get('topics'), project: p.get('project'), persona: p.get('persona'), brain: p.get('brain'), machine: p.get('machine'), since: p.get('since') }), ctx));
         }
         case 'GET /unpicked':
           return sendJson(res, 200, { events: service.unpicked({ olderMs: Number.parseInt(url.searchParams.get('older_ms') || '0', 10) || 0 }) });
@@ -125,13 +125,13 @@ export function createHandler(service, store) {
 function queryOf(url) {
   const p = url.searchParams;
   const ids = p.get('ids') ? p.get('ids').split(',').filter(Boolean) : null;
-  return { project: p.get('project') || null, topic: p.get('topic') || null, thread: p.get('thread') || null, persona: p.get('persona') || null, brain: p.has('brain') ? p.get('brain') : null, machine: p.has('machine') ? p.get('machine') : null, ids, hold: p.get('hold') === '1' };
+  return foldNames({ project: p.get('project') || null, topic: p.get('topic') || null, thread: p.get('thread') || null, persona: p.get('persona') || null, brain: p.has('brain') ? p.get('brain') : null, machine: p.has('machine') ? p.get('machine') : null, ids, hold: p.get('hold') === '1' });
 }
 
 /** Request context (model 3): the caller's brain, its readable name and machine from the headers; absent → null. */
 function ctxOf(req) {
   const h = (k) => { const v = req.headers[k]; return v == null || String(v).trim() === '' ? null : String(v).trim(); };
-  return { brain: h('x-comms-brain'), brain_name: h('x-comms-brain-name'), machine: normalizeMachine(h('x-comms-machine')) };
+  return foldNames({ brain: h('x-comms-brain'), brain_name: h('x-comms-brain-name'), machine: normalizeMachine(h('x-comms-machine')) });
 }
 
 function findKey(req, url) {

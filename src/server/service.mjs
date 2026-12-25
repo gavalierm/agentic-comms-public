@@ -373,7 +373,7 @@ export class Service {
     if (present(brain)) {
       let id = String(brain);
       if (!all.some((t) => t.brain === id)) {
-        const named = [...new Set(all.filter((t) => t.brain && t.brain_name === id).map((t) => t.brain))];
+        const named = [...new Set(all.filter((t) => t.brain && namedBrain(t, id)).map((t) => t.brain))];
         if (named.length > 1) throw ambiguousError(project, topic, live(all.filter((t) => named.includes(t.brain))));
         if (named.length === 1) id = named[0];
       }
@@ -817,7 +817,7 @@ export class Service {
       // topics only (no oracle, P-041); several projects with the name stay a question for the operator (held).
       if (!t && topic !== PERSONA_MAIN_TOPIC) {
         const same = this.store.topics().filter((x) => x.topic === topic && x.project !== project && x.state !== 'closed' && x.visibility !== 'private'
-          && (!addr.brain || x.brain === addr.brain || x.brain_name === addr.brain));
+          && (!addr.brain || x.brain === addr.brain || namedBrain(x, addr.brain)));
         const own = fromBrain != null ? same.filter((x) => x.brain === fromBrain) : [];
         const found = own.length ? own : same;
         if (new Set(found.map((x) => x.project)).size === 1) throw wrongProjectError(project, topic, found);
@@ -908,7 +908,7 @@ export class Service {
    */
   personaTopic(persona, project, topic, addr = {}, fromBrain = null) {
     const list = this.store.topics().filter((t) => t.project === project && t.topic === topic && t.state !== 'closed' && t.persona === persona
-      && (!addr.brain || t.brain === addr.brain || t.brain_name === addr.brain) && (!addr.machine || t.machine === addr.machine)).sort(byUpdatedDesc);
+      && (!addr.brain || t.brain === addr.brain || namedBrain(t, addr.brain)) && (!addr.machine || t.machine === addr.machine)).sort(byUpdatedDesc);
     const own = fromBrain != null ? list.find((t) => t.brain === fromBrain) : null;
     if (own) return own;
     return new Set(list.map((t) => t.brain ?? null)).size === 1 ? list[0] : null;
@@ -2203,6 +2203,9 @@ function placeList(recs) {
 function exactAddresses(recs, project, topic) {
   return [...new Set(recs.filter((t) => t.brain).map((t) => `${t.brain}:${project}/${topic}`))].join(' alebo ') || `${project}/${topic}`;
 }
+
+/** The record's brain has this readable name; the case does not matter. */
+const namedBrain = (rec, name) => String(rec.brain_name || '').toLowerCase() === String(name).toLowerCase();
 
 /** Brain of a request: the body or query value, else X-Comms-Brain; null when none (a sender without a brain). */
 function requestBrain(v, ctx = {}) {

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Store } from './store.mjs';
 import { Service } from './service.mjs';
 import { createHandler } from './http.mjs';
-import { migrateData } from './migrate.mjs';
+import { migrateData, foldStoredNames } from './migrate.mjs';
 import { socketPath } from '../common/paths.mjs';
 import { nowIso } from '../common/util.mjs';
 import { tryPidLock } from '../common/lock.mjs';
@@ -76,6 +76,7 @@ async function startLocked({ store, sock, lock, tcp, log, managed, onLost }) {
   // served, each step with its own backup; a failed verification throws MigrationError and the service does not start.
   const migration = migrateData(store, { log });
   if (migration.migrated) log(`migrated (${migration.steps.join(', ')}) to schema 3, backup ${migration.backup}`);
+  foldStoredNames(store, { log });
 
   store.log = log;
   const service = new Service(store, { log });

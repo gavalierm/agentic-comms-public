@@ -26,6 +26,18 @@ export function isValidName(s) {
   return typeof s === 'string' && NAME_RE.test(s);
 }
 
+/** Fields that hold a mail name. Names do not depend on case (operator 2026-12-25); a brain_name is a label, compared so. */
+const NAME_FIELDS = new Set(['project', 'topic', 'persona', 'from_project', 'from_topic', 'brain', 'from_brain', 'to_brain', 'topics', 'target']);
+/**
+ * The same value with every mail name in lower case, at any depth. The one place of the rule: the server folds each
+ * request (http.mjs) and the stored records once (migrate.mjs), so every comparison stays exact.
+ */
+export function foldNames(v) {
+  if (Array.isArray(v)) return v.map(foldNames);
+  if (!v || typeof v !== 'object') return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, typeof x === 'string' ? (NAME_FIELDS.has(k) ? x.toLowerCase() : x) : foldNames(x)]));
+}
+
 /** Mailbox of a persona's main thread: reserved project `@<persona>`, topic `main`. */
 export const PERSONA_MAIN_TOPIC = 'main';
 export function personaProject(persona) {

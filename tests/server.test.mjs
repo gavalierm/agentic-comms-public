@@ -672,3 +672,27 @@ test('decide redirect refuses an expired held message like deliver; a private de
   assert.deepEqual(r.delivered_to, { project: 'p', topic: 'target' });
   assert.equal((await c.receive({ project: 'p', topic: 'target' })).messages.length, 1);
 });
+
+test('mail names do not depend on case: requests, and records stored before the rule', async (t) => {
+  const a = makeInstance('case');
+  let sa = await startInstance(a);
+  t.after(async () => { await sa.stop(); cleanup(a.dir); });
+  const c = api(a);
+  await c.register({ project: 'Zeta', topic: 'Dash', subject: 'S' });
+  await c.send({ project: 'ZETA', topic: 'dash', level: 'assist', text: 'x' });
+  assert.equal((await c.receive({ project: 'zeta', topic: 'DASH' })).length, 1);
+
+  // A record written by the older server keeps its capitals until the start folds it.
+  await sa.stop();
+  const tdir = path.join(a.dir, 'topics');
+  const [file] = fs.readdirSync(tdir);
+  const rec = JSON.parse(fs.readFileSync(path.join(tdir, file), 'utf8'));
+  fs.rmSync(path.join(tdir, file));
+  fs.writeFileSync(path.join(tdir, 'old.json'), JSON.stringify({ ...rec, project: 'Zeta' }));
+  const meta = path.join(a.dir, 'meta.json');
+  const { names_folded: _, ...before } = JSON.parse(fs.readFileSync(meta, 'utf8'));
+  fs.writeFileSync(meta, JSON.stringify(before));
+  sa = await startInstance(a);
+  assert.deepEqual(fs.readdirSync(tdir), [file]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(tdir, file), 'utf8')).project, 'zeta');
+});

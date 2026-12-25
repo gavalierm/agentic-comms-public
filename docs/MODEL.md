@@ -16,6 +16,8 @@ Skratky: LC = `src/server/lifecycle.mjs`, SV = `src/server/service.mjs`, HT = `s
 | Pošta a workflow sa **vydávajú spolu** (pošta 0.5.0 + workflow 1.8.0 = model 2; model 3 = téma brain + stroj + projekt + téma), **bez vrstvy kompatibility**: žiadne odvodené polia, aliasy ani vetvy podľa verzie druhej strany. | LC `MAIL_MODEL = 3`, CL `MAIL_MODEL = 3` |
 | Nesúlad modelu **zlyhá nahlas** a nič nestratí: server odmietne požiadavku bez `X-Comms-Model: 3` kódom **426** („mail model 3 (topic = brain + machine + project + topic): update mail and workflow together“) a nič nezapíše; klient pri `/health` s iným `model` alebo pri 426 hlási `MODEL_MISMATCH` („comms model <n> ≠ 3: update mail and workflow together“), CLI skončí **kódom 3**, nič nečíta, nezapíše ani nezaradí do outboxu. | HT, CL `ensureRunning`, `request`, CLI kódy |
 
+Mená (projekt, téma, persona, id brainu) nezávisia od veľkosti písmen (operátor 2026-12-25): server ich pri vstupe prevedie na malé písmená (`foldNames`), uložené záznamy raz pri štarte. `brain_name` je popis: ostáva v pôvodnom tvare a porovnáva sa bez ohľadu na veľkosť.
+
 ## 2. Životný cyklus `status`
 
 | `status` | Význam | Konečný | `inbox` | `owed` | `awaiting` |

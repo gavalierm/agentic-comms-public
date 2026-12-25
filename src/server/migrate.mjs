@@ -4,9 +4,9 @@
 // project + topic). A stop in the middle of a step leaves the earlier schema in meta.json and the step runs again.
 import fs from 'node:fs';
 import path from 'node:path';
-import { nowIso, normalizeMachine, listJsonFiles, readJson, readRecord, writeJson } from '../common/util.mjs';
+import { nowIso, normalizeMachine, listJsonFiles, readJson, readRecord, writeJson, foldNames } from '../common/util.mjs';
 import { DATA_SCHEMA, migrateRecord, verifyInvariants, statusCounts, isFinal } from './lifecycle.mjs';
-import { topicKey, sameTopicKey } from './store.mjs';
+import { topicKey, sameTopicKey, topicHash } from './store.mjs';
 
 /** Schema written by migration 4b (mail model 2); schema 3 follows as its own step. */
 export const SCHEMA_2 = 2;
@@ -225,4 +225,45 @@ export function verifySchema3(messages, topics) {
     else open.set(k, t.machine);
   }
   return errors;
+}
+
+/**
+ * Stored mail names in lower case (foldNames), once per data folder (`meta.names_folded`). Two topic records that differ
+ * only in case become one: the open one, else the newer; the backup keeps both. Returns { backup, changed }.
+ */
+export function foldStoredNames(store, { log = () => {}, at = nowIso() } = {}) {
+  const meta = store.meta();
+  if (!meta || meta.names_folded) return { changed: 0 };
+  const files = (dir) => listJsonFiles(dir).map((f) => path.join(dir, f));
+  const plain = ['messages', 'notices', 'turns', 'threads'].flatMap((d) => files(store.dirs[d])).map((file) => ({ file, rec: store.record(file) }))
+    .filter((r) => r.rec).map((r) => {
+      const rec = foldNames(r.rec);
+      // Recent rows of a topic are keyed by its names (`topic:<brain>/<project>/<topic>`), in the record and its file name.
+      const key = String(rec.key || '').startsWith('topic:') ? rec.key.toLowerCase() : null;
+      return { ...r, out: key ? { ...rec, key } : rec, to: key ? store.threadFile(key) : r.file };
+    }).filter((r) => r.to !== r.file || JSON.stringify(r.out) !== JSON.stringify(r.rec));
+  const topics = files(store.dirs.topics).map((file) => ({ file, rec: store.record(file) })).filter((r) => r.rec)
+    .map((r) => ({ ...r, out: foldNames(r.rec) })).map((r) => ({ ...r, to: path.join(store.dirs.topics, `${topicHash(r.out)}.json`) }))
+    .filter((r) => r.to !== r.file || JSON.stringify(r.out) !== JSON.stringify(r.rec));
+  const changed = plain.length + topics.length;
+  let backup = null;
+  if (changed) {
+    backup = backupOnce(store, { at, from: 'names', name: 'names', log });
+    const rank = (t) => `${t.state === 'closed' ? 0 : 1} ${t.updated_at || ''}`;
+    for (const r of plain) {
+      // Recent records of two spellings of one topic become one, with the rows of both.
+      const same = r.to !== r.file ? store.record(r.to) : null;
+      const rows = same?.recent ? [...same.recent, ...(r.out.recent || [])].sort((a, b) => a.seq - b.seq) : null;
+      writeJson(r.to, rows ? { ...r.out, recent: rows, cursor: Math.max(same.cursor || 0, r.out.cursor || 0) } : r.out);
+      if (r.to !== r.file) fs.unlinkSync(r.file);
+    }
+    for (const r of topics) {
+      const other = r.to !== r.file ? store.record(r.to) : null;
+      writeJson(r.to, other && rank(other) > rank(r.out) ? foldNames(other) : r.out);
+      if (r.to !== r.file) fs.unlinkSync(r.file);
+    }
+  }
+  store.saveMeta({ ...meta, names_folded: at });
+  if (changed) { backupDone(store); log(`migration names: ${changed} record(s) in lower case, backup ${backup}`); }
+  return { backup, changed };
 }

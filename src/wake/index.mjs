@@ -73,7 +73,10 @@ export const KEEPALIVE_TEMPLATE = 'turn interrupted, continue from handover';
 /** Continuation (P-026): a turn closed with a next step left in the handover is rung once per step. */
 export const CONTINUE_TEMPLATE = 'turn ended with a next step, continue from handover';
 /**
- * Hourly ring limit of a pair for an event: a blocker and a steer get twice the limit (report 2026-11-17: a steer to a thread
+ * Hourly ring limit of a pair for an event. It is a stop for two agents that ring each other without end in ever new words
+ * (the same text stops by `stopOnRepeat`), no pace of work: 60 days with a limit of 6 held 51 of 2 323 rings, none of them a
+ * loop; two threads that work together need up to 13 an hour (2026-12-31: a deploy request was held for 44 min and the operator
+ * had to notice it). A blocker and a steer get twice the limit (report 2026-11-17: a steer to a thread
  * working with another one waited 20 min behind six assists of the hour). They still count in the pair, so a loop still
  * stops; repeated text stops by `stopOnRepeat`. A reply to a blocker or a steer likewise (2026-11-18: the answer a blocked
  * sender waited for lay 36 min behind the limit of 6 while the blocker itself had 12).
@@ -85,7 +88,7 @@ export function pairLimit(ev, limitPerHour) {
 }
 
 export const DEFAULTS = {
-  limitPerHour: 6, stopOnRepeat: 2, maxEventAgeMs: 60 * 60 * 1000, waitMs: 25_000, reconnectMs: 1000, maxReconnectMs: 30_000,
+  limitPerHour: 20, stopOnRepeat: 2, maxEventAgeMs: 60 * 60 * 1000, waitMs: 25_000, reconnectMs: 1000, maxReconnectMs: 30_000,
   keepaliveIntervalMs: 60_000, keepaliveMaxPerHour: 3, keepaliveDelayMs: 60_000, continueDelayMs: 10_000, continueCheckMs: 5_000, idleDedupeMs: 120_000,
   // goneCheckMs: a held message's holder is asked T3 whether it still exists at most this often (each poll costs a call).
   queuedStartMs: 120_000, turnBusyMaxMs: TURN_BUSY_MAX_MS, stoppedGraceMs: STOPPED_GRACE_MS, goneCheckMs: 60_000, runningCheckMs: 5_000,
@@ -436,7 +439,8 @@ export class Waker {
         // The window has room once recent.length - lim + 1 rings left it: the last of them is index recent.length - lim
         // (2026-11-18: the oldest ring + 1 h said 07:52 for 8 rings over a limit of 6; three had to leave, 07:57).
         limit.free_at = new Date([...recent].sort((a, b) => a - b)[recent.length - lim] + HOUR).toISOString();
-        this.hold({ ...ev, counted: true }, now, 'limit');
+        // free_at: `comms status` of the sender says when the bell comes.
+        this.hold({ ...ev, counted: true, free_at: limit.free_at }, now, 'limit');
       }
       this.state.save();
       this.log(`limit ${ev.seq} (${limit.reason}): ${limit.detail}; správa ${ev.message_id} ${limit.free_at ? `zazvoní, keď sa okno uvoľní (${limit.free_at})` : 'čaká na ďalší ťah'}`);
@@ -694,7 +698,7 @@ export class Waker {
       }
       this.log(`release ${ev.message_id || key} → ${ev.holder}: ${ev.held_reason === 'running' ? 'ťah vlákna skončil' : ev.held_reason === 'limit' ? 'okno limitu sa uvoľnilo' : ev.held_reason === 'queued' ? 'zaradený zvonček už nečaká' : 'diskusia s operátorom skončila'}`);
       released += 1;
-      const { held_at: _a, held_reason: _r, ...orig } = ev;
+      const { held_at: _a, held_reason: _r, free_at: _f, ...orig } = ev;
       await this.handle({ ...orig, created_at: new Date(this.now()).toISOString(), released: true });
     }
     return released;

@@ -65,7 +65,7 @@ async function setup(t, { holderMode = null, adapter = fakeAdapter(), ...wakeOpt
   const logs = [];
   const waker = new Waker({
     client: makeClient(inst), adapter, stateFile: path.join(stateDir, 'wake-state.json'),
-    log: (m) => logs.push(m), now: () => clock.t, maxEventAgeMs: 1e12, idleDedupeMs: 0, ...wakeOpts,
+    log: (m) => logs.push(m), now: () => clock.t, maxEventAgeMs: 1e12, idleDedupeMs: 0, limitPerHour: 6, ...wakeOpts,
   });
   await waker.initCursor();
   return { inst, client, waker, adapter, clock, logs, stateDir, svc: srv.srv.service };
@@ -214,6 +214,7 @@ test('a message above the hourly limit is held and rung once the window has room
   const held = Object.values(waker.state.held);
   assert.equal(held.length, 1);
   assert.equal(held[0].held_reason, 'limit');
+  assert.ok(Date.parse(held[0].free_at) > clock.t, 'the time of the bell');
   const notice = (await client.notices()).notices.find((n) => n.kind === 'wake-limit');
   assert.match(notice.detail, /zazvoní, keď sa okno uvoľní/);
   // Still a full window: nothing.

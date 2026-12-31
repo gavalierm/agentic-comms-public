@@ -46,7 +46,7 @@ import { readJson, readRecord, writeJson, nowIso, normalizeMachine, parseTimesta
 import { resolveConfig, Client } from '../client/index.mjs';
 import { Store } from '../server/store.mjs';
 import { selfRestartEnabled } from '../common/selfrestart.mjs';
-import { createT3Adapter, DEFAULT_T3_COMMAND, DEFAULT_T3_STATUS_COMMAND, RING_RECHECK_MS } from '../adapters/t3/index.mjs';
+import { createT3Adapter, DEFAULT_T3_COMMAND, DEFAULT_T3_STATUS_COMMAND } from '../adapters/t3/index.mjs';
 
 /** Fixed template; the workflow hook recognises this prefix (policy `wake_template`, P-047). */
 export const WAKE_TEMPLATE = 'you have mail in topic';
@@ -99,6 +99,11 @@ export const DEFAULTS = {
   // A continuation or timer ring that failed, or whose thread state T3 did not give, is tried again after this long (not
   // in every 5 s round while T3 is down).
   continueRetryMs: 60_000,
+  // A ring T3 took is not yet a turn: the provider can refuse its run at once (a usage limit, a lost conversation, a session
+  // that cannot restart while the thread's background work runs). The thread is looked at after each of these times (the
+  // last one repeats) and rung again while its last run failed, for refusedMaxMs; then one operator notice. Cause
+  // (2026-12-31): one retry after 6 s fell into the same refusal, and the continuation counted as rung.
+  refusedRetryMs: [6_000, 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000], refusedMaxMs: 48 * 60 * 60_000,
   // A continuation or timer due longer ago gets one notice and no ring: a machine whose wake did not ring for weeks would
   // start every old thread at once when it rings again (report-d9881d5c). Longer than a machine off over a long weekend.
   continueMaxAgeMs: 7 * 24 * 60 * 60_000,
@@ -246,6 +251,8 @@ export class WakeState {
     this.jobs = d.jobs || {};
     // message id → { count, at, noticed }: the reminder rings of a message still pending (Waker.remindOnce).
     this.reminded = d.reminded || {};
+    // holder → { text, at, since, n }: the last ring T3 took, until the thread is seen to have started (recheckRings).
+    this.unstarted = d.unstarted || {};
     // Why the adapter cannot ring (its CLI is not on this machine), else null: the session status line shows it.
     this.adapter_missing = d.adapter_missing || null;
     this.updated_at = d.updated_at || null;
@@ -285,7 +292,7 @@ export class WakeState {
 
   save() {
     this.updated_at = nowIso();
-    if (this.file) writeJson(this.file, { cursor: this.cursor, rings: this.rings, last: this.last, keepalive: this.keepalive, continued: this.continued, queued: this.queued, queued_run: this.queuedRun, idle: this.idle, held: this.held, jobs: this.jobs, reminded: this.reminded, adapter_missing: this.adapter_missing, updated_at: this.updated_at });
+    if (this.file) writeJson(this.file, { cursor: this.cursor, rings: this.rings, last: this.last, keepalive: this.keepalive, continued: this.continued, queued: this.queued, queued_run: this.queuedRun, idle: this.idle, held: this.held, jobs: this.jobs, reminded: this.reminded, unstarted: this.unstarted, adapter_missing: this.adapter_missing, updated_at: this.updated_at });
   }
 }
 
@@ -378,6 +385,12 @@ export class Waker {
       this.hold(ev, now);
       return skip('discussion');
     }
+    // The provider refused the last ring moments ago: another one now is refused the same way. recheckRings rings the thread
+    // again and the turn that starts sees this mail too.
+    if (th.known && this.justRefused(holder, now, th.failed)) {
+      this.hold(ev, now, 'queued');
+      return skip('refused');
+    }
     // A ring queued behind this run (pruned above) has not started yet: its turn will see this mail too. Behind an open
     // record only while the thread really runs that run: a stale record (interrupted, Stop lost) or another T3 run means
     // the queued ring has started or was lost, so this mail rings. A closed run within queuedStartMs: the ring is starting.
@@ -455,7 +468,7 @@ export class Waker {
     let result;
     try {
       // The link is not part of `text`: the state, the dedupe (bellKey) and the log keep the bell alone.
-      result = await this.adapter.ring(String(ev.holder), sentText(ev, this.opts.machine));
+      result = await this.ringThread(String(ev.holder), sentText(ev, this.opts.machine));
     } catch (e) {
       result = { ok: false, stderr: e.message };
     }
@@ -502,6 +515,55 @@ export class Waker {
       this.state.save();
     }
     return why;
+  }
+
+  /** Ring through the adapter; a ring T3 took is kept until recheckRings sees that the thread started. */
+  async ringThread(thread, text) {
+    const result = await this.adapter.ring(thread, text);
+    if (result && result.ok && typeof this.adapter.status === 'function') {
+      const now = this.now();
+      this.state.unstarted[thread] = { since: now, n: 0, ...this.state.unstarted[thread], text, at: now };
+      this.state.save();
+    }
+    return result;
+  }
+
+  /** The provider refused the thread's ring less than a minute ago (seen by recheckRings, or `failed` = its state now). */
+  justRefused(thread, now, failed = false) {
+    const r = this.state.unstarted[thread];
+    return !!r && (failed || r.n > 0) && now - r.at < this.opts.refusedRetryMs[1];
+  }
+
+  /**
+   * One look at every thread whose last ring is not confirmed and whose time came (refusedRetryMs): a thread that runs, or
+   * whose last run did not fail, has started; a failed one gets the same ring again. Returns the number rung.
+   */
+  async recheckRings(signal) {
+    if (this.adapterMissing()) return 0;
+    const steps = this.opts.refusedRetryMs;
+    let rang = 0;
+    for (const [thread, r] of Object.entries(this.state.unstarted)) {
+      if (signal && signal.aborted) break;
+      const now = this.now();
+      if (now - r.at < steps[Math.min(r.n, steps.length - 1)]) continue;
+      const st = await this.t3State(thread);
+      // T3 does not answer: looked at again after the same time, no ring.
+      if (!st.known) { r.at = now; continue; }
+      if (this.state.unstarted[thread] !== r) continue;   // rung by another round meanwhile
+      if (!st.failed) { delete this.state.unstarted[thread]; this.state.save(); continue; }
+      if (now - r.since > this.opts.refusedMaxMs) {
+        const made = await this.notice({ kind: 'turn-stalled', title: `Vlákno sa nedá zobudiť: ${thread}`, thread,
+          detail: `Poskytovateľ odmieta každý beh vlákna od ${new Date(r.since).toISOString()} (${r.n + 1} zvončekov). Posledný: „${r.text}“. Otvor vlákno v T3, chyba je pri poslednej správe.` }, this.kaClient);
+        if (made) delete this.state.unstarted[thread]; else r.at = now;
+        this.state.save();
+        continue;
+      }
+      r.n += 1;   // before the ring: ringThread keeps it
+      const again = await this.ringThread(thread, r.text);
+      if (!(again && again.ok)) { r.at = now; this.state.save(); } else rang += 1;
+      this.log(`ring of ${thread} refused by the provider (run failed); ${r.n}. repeat: ${again && again.ok ? 'ok' : `failed (${(again && (again.stderr || again.stdout)) || '?'})`}`);
+    }
+    return rang;
   }
 
   /**
@@ -628,6 +690,7 @@ export class Waker {
         // Held behind a queued ring or a fresh idle ring of the same bell: released once neither waits any more (handle
         // decides again; the message rings only while pending).
         const h = String(ev.holder);
+        if (this.state.unstarted[h]) continue;
         const rec = turns.find((x) => x.thread === h) || null;
         this.state.pruneQueued(turns, this.now(), this.opts.queuedStartMs);
         if (this.state.queued[h]) {
@@ -744,7 +807,7 @@ export class Waker {
       if (item.holder_machine && this.opts.machine && normalizeMachine(item.holder_machine) !== normalizeMachine(this.opts.machine)) { out.push(res('skipped', 'other-machine')); continue; }
       if (!open) { out.push(res('skipped', 'turns-unknown')); continue; }
       if (rungNow.has(holder)) { out.push(res('skipped', 'this-round')); continue; }
-      if (this.dueFailed[item.id]) { out.push(res('skipped', 'retry')); continue; }
+      if (this.dueFailed[item.id] || this.justRefused(holder, now)) { out.push(res('skipped', 'retry')); continue; }
       const text = dueText(item);
       // This very wait was rung and only its confirmation is owed (it failed): confirmed again, never rung again.
       // The ring was repeated in every cycle while the service could not write the confirmation (audit 2026-11-22, M9).
@@ -753,7 +816,7 @@ export class Waker {
       if (!owed) {
         if (await busy(holder)) { out.push(res('skipped', 'running')); continue; }
         let result;
-        try { result = await this.adapter.ring(holder, text); } catch (e) { result = { ok: false, stderr: e.message }; }
+        try { result = await this.ringThread(holder, text); } catch (e) { result = { ok: false, stderr: e.message }; }
         err = result && result.ok ? null : ((result && (result.stderr || result.stdout)) || 'neznáma chyba');
         if (err && !PERMANENT_RING_FAILURE.test(err)) {
           this.stats.failed += 1;
@@ -846,7 +909,7 @@ export class Waker {
     this.state.save();
     try { await this.kaClient.turn({ thread: turn.thread, attempt: true }); } catch (e) { this.log(`keepalive: záznam pokusu zlyhal: ${e.message}`); }
     let result;
-    try { result = await this.adapter.ring(String(turn.thread), KEEPALIVE_TEMPLATE); } catch (e) { result = { ok: false, stderr: e.message }; }
+    try { result = await this.ringThread(String(turn.thread), KEEPALIVE_TEMPLATE); } catch (e) { result = { ok: false, stderr: e.message }; }
     if (result && result.ok) {
       this.stats.keepalive_rang += 1;
       // The resumed turn opens a new record (new opened_at), so it is not rung again.
@@ -914,7 +977,7 @@ export class Waker {
     const now = this.now();
     // A ring of this very turn failed: tried again after continueRetryMs, not in every round (T3 is down).
     const failed = (this.continueFailed ||= {})[turn.thread];
-    if (failed && failed.closed_at === turn.closed_at && now - failed.at < this.opts.continueRetryMs) return res('skipped', 'retry');
+    if ((failed && failed.closed_at === turn.closed_at && now - failed.at < this.opts.continueRetryMs) || this.justRefused(turn.thread, now)) return res('skipped', 'retry');
     // P-061 timer: a turn closed with resume_at is rung at that time (a deferral), else after continueDelayMs.
     const due = turn.resume_at ? Date.parse(turn.resume_at) : Date.parse(turn.closed_at) + this.opts.continueDelayMs;
     if (now < due) return res('skipped', 'delay');
@@ -941,7 +1004,7 @@ export class Waker {
     // the next same step was reported as a stall after a ring that never came (audit 2026-11-22, M17). A stop
     // between the ring and its record rings once more at the next start: a lost ring is worse than a double one.
     let result;
-    try { result = await this.adapter.ring(String(turn.thread), CONTINUE_TEMPLATE); } catch (e) { result = { ok: false, stderr: e.message }; }
+    try { result = await this.ringThread(String(turn.thread), CONTINUE_TEMPLATE); } catch (e) { result = { ok: false, stderr: e.message }; }
     if (result && result.ok) {
       delete this.continueFailed[turn.thread];
       this.state.continued[turn.thread] = { next: turn.next, closed_at: turn.closed_at, at: now, stalled: false };
@@ -962,6 +1025,7 @@ export class Waker {
     const every = Math.max(1000, Math.min(this.opts.continueCheckMs ?? this.opts.keepaliveIntervalMs, this.opts.keepaliveIntervalMs));
     while (!signal || !signal.aborted) {
       try {
+        await this.recheckRings(signal);
         await this.continueOnce(signal);
       } catch (e) {
         if (signal && signal.aborted) break;
@@ -1382,7 +1446,7 @@ export function resolveWakeConfig(opts = {}, env = process.env) {
 /** Adapter by name; `none` logs only (nothing is woken). */
 export function createAdapter(cfg, log = () => {}) {
   switch (cfg.adapter) {
-    case 't3': return createT3Adapter({ command: cfg.command, statusCommand: cfg.statusCommand, recheckMs: RING_RECHECK_MS, log });
+    case 't3': return createT3Adapter({ command: cfg.command, statusCommand: cfg.statusCommand });
     case 'none': case '': case null: case undefined: return null;
     default: throw new Error(`neznámy adaptér budenia „${cfg.adapter}“ (pilot má iba t3)`);
   }

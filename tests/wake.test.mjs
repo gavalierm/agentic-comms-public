@@ -358,22 +358,6 @@ test('adapter t3 runs the configured command with <threadId> <text>; failure is 
   assert.equal((await missing.ring('thr-1', 'x')).ok, false);
   assert.deepEqual(parseCommand('t3 thread send --base-dir "/x y"'), ['t3', 'thread', 'send', '--base-dir', '/x y']);
   assert.deepEqual(createT3Adapter().command, ['t3', 'thread', 'send']);
-
-  // A ring the CLI took and the provider failed (run failed, nothing active) is rung once more; a completed run is not
-  // (report 2026-12-08: an alarm lost this way).
-  const rung = async (status) => {
-    const log = path.join(dir, `recheck-${status}.log`);
-    const lines = [];
-    const cmd = [process.execPath, FAKE_T3];
-    const b = createT3Adapter({ command: cmd, statusCommand: [...cmd, 'show'], recheckMs: 20, log: (l) => lines.push(l), env: { ...process.env, FAKE_T3_LOG: log, FAKE_T3_STDOUT: JSON.stringify({ thread: { status, activeRunId: null } }) } });
-    await b.ring('thr-2', 'alarm');
-    await waitFor(() => fs.readFileSync(log, 'utf8').includes('show'));
-    if (status === 'failed') await waitFor(() => lines.length === 1);
-    else await new Promise((r) => setTimeout(r, 80));
-    return fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)[0]);
-  };
-  assert.deepEqual(await rung('failed'), ['thr-2', 'show', 'thr-2']);
-  assert.deepEqual(await rung('completed'), ['thr-2', 'show']);
 });
 
 // Windows fixes reported from another machine (comms-public #1, #2): the T3 CLI is a .cmd outside PATH, and a restart of
@@ -1500,4 +1484,40 @@ test('a workflow thread T3 runs gets no ring behind the run (closed record too);
   await waker.releaseHeld();
   assert.equal(adapter.calls.length, 1, 'rung behind the run after the cap');
   assert.deepEqual(waker.state.held, {});
+});
+
+// keep: core
+// 2026-12-08 an alarm, 2026-12-31 a continuation lost: T3 took the ring and the provider refused its run (a lost conversation,
+// a usage limit, a session that cannot restart while the thread's background work runs).
+test('a ring whose run the provider refused is rung again until the thread starts; mail meanwhile waits for that turn; never started: one notice', async (t) => {
+  const adapter = t3Adapter();
+  const { client, waker, clock } = await setup(t, { adapter });
+  const state = (status, run = null) => { adapter.status = async () => ({ ok: true, running: !!run, archived: false, status, run }); };
+  const after = async (ms) => { clock.t += ms; await waker.recheckRings(); return adapter.calls.length; };
+  const mail = async (text) => { await client.send({ project: 'p', topic: 't', level: 'assist', text, thread_id: `thr-${text}` }); await waker.pollOnce(500); };
+  state('completed');
+  await mail('one');
+  assert.equal(adapter.calls.length, 1);
+  state('failed');
+  await mail('two');
+  assert.equal(adapter.calls.length, 1, 'no second ring into the same refusal');
+  assert.equal(await after(6_000), 2);
+  assert.equal(await after(6_000), 2, 'the next try comes later');
+  assert.equal(await after(60_000), 3);
+  assert.equal(new Waker({ client, adapter, stateFile: waker.state.file }).state.unstarted['thr-1'].n, 2, 'survives a restart');
+  // The thread started, picked both messages and ended: nothing more rings.
+  state('running', 'run-1');
+  assert.equal(await after(5 * 60_000), 3);
+  await client.receive({ project: 'p', topic: 't' });
+  state('completed');
+  await waker.releaseHeld();
+  assert.equal(await after(60 * 60_000), 3);
+  assert.deepEqual([waker.state.unstarted, waker.state.held], [{}, {}]);
+  // Refused for good: rung for refusedMaxMs, then the operator is told once and it stops.
+  await mail('three');
+  state('failed');
+  for (let i = 0; i < 120; i += 1) await after(30 * 60_000);
+  const rung = adapter.calls.length;
+  assert.equal(await after(30 * 60_000), rung);
+  assert.equal((await client.notices()).notices.filter((n) => n.kind === 'turn-stalled').length, 1);
 });

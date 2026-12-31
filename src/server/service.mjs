@@ -2317,7 +2317,7 @@ export function publicMessage(m) {
     to_brain: m.to_brain ?? null, to_machine: m.to_machine ?? null, from_brain: m.from_brain ?? null, from_machine: m.from_machine ?? null,
     to_thread: m.to_thread, level: m.level, text: m.text, status: m.status, resolution: m.resolution || null,
     picked_at: m.picked_at || null, picked_by_thread: m.picked_by_thread || null,
-    sender: m.sender, thread_id: m.thread_id, from_project: m.from_project, from_topic: m.from_topic,
+    sender: m.sender, thread_id: m.thread_id, thread_machine: m.thread_machine ?? null, from_project: m.from_project, from_topic: m.from_topic,
     reply_to: m.reply_to, reply_state: m.reply_state || null, wait_for: m.wait_for || null,
     answer_state: m.answer_state || null, answer_id: m.answer_id || null, code_answer: m.code_answer || null, expired_at: m.expired_at || null,
     cancels: m.cancels || null, cancelled_by: m.cancelled_by || null, created_at: m.created_at, stamp: m.stamp || null,

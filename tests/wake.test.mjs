@@ -1399,6 +1399,31 @@ test('stale open discussion record: a steer/assist rings when T3 does not run th
 });
 
 // keep: core
+// 2026-12-31: the operator stopped a run whose dialog was open; no hook cleared `waiting_operator`, so the mail was held for ever.
+test('run stopped by the operator (dialog or discussion open): the held mail rings after the grace, not while the dialog is open', async (t) => {
+  for (const flag of ['dialog', 'discussion']) {
+    const adapter = t3Adapter();
+    const { client, waker, clock } = await setup(t, { adapter, goneCheckMs: 0 });
+    const o = await client.turn({ thread: 'thr-1', state: 'open', machine: 'm1', ...(flag === 'discussion' ? { discussion: 'open' } : {}) });
+    if (flag === 'dialog') await client.turn({ thread: 'thr-1', waiting_operator: true, opened_at: o.turn.opened_at });
+    adapter.threads['thr-1'] = { run: 'run-1' };
+    await client.send({ project: 'p', topic: 't', level: 'assist', text: 'deploy', thread_id: 'thr-s' });
+    await waker.pollOnce(500);
+    if (flag === 'dialog') clock.t += 2 * TURN_BUSY_MAX_MS;   // an open dialog holds however long the operator thinks
+    await waker.releaseHeld();
+    adapter.threads['thr-1'] = {};   // stopped: T3 has no run, the record stays open
+    await waker.releaseHeld();
+    clock.t += 4 * 60_000;
+    await waker.releaseHeld();
+    assert.deepEqual(adapter.calls, [], `${flag}: the operator may still write`);
+    clock.t += 2 * 60_000;
+    await waker.releaseHeld();
+    assert.equal(adapter.calls.filter((c) => c.holder === 'thr-1').length, 1, `${flag}: rung after the grace`);
+    assert.deepEqual(waker.state.held, {});
+  }
+});
+
+// keep: core
 test('archived or gone holder: a steer/assist is undelivered instead of held for the discussion, the sender gets `undelivered <id>`; a topic held by another thread keeps it', async (t) => {
   const adapter = t3Adapter();
   const ctx = await setup(t, { adapter, goneCheckMs: 0 });

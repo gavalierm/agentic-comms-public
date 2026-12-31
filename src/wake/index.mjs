@@ -58,6 +58,11 @@ export const RECIPIENT_CLOSED_TEMPLATE = 'recipient closed';
 export const WAKE_TYPES = ['blocker', 'steer', 'assist', 'reply'];
 /** A due wait whose ring failed is tried again after this long (it stays due on the service meanwhile). */
 const DUE_RETRY_MS = 60_000;
+/**
+ * A turn record still open though T3 no longer runs the thread: the operator stopped the run (no Stop hook, no end of the
+ * dialog reaches the service). The held mail waits this long for the operator's next prompt, then it rings.
+ */
+const STOPPED_GRACE_MS = 5 * 60 * 1000;
 /** The service's event when a thread's discussion with the operator ends: the held rings of that holder go out. */
 export const DISCUSSION_CLOSED = 'discussion-closed';
 /** Held rings at most this long and this many (the message itself waits in the mailbox anyway). */
@@ -83,7 +88,7 @@ export const DEFAULTS = {
   limitPerHour: 6, stopOnRepeat: 2, maxEventAgeMs: 60 * 60 * 1000, waitMs: 25_000, reconnectMs: 1000, maxReconnectMs: 30_000,
   keepaliveIntervalMs: 60_000, keepaliveMaxPerHour: 3, keepaliveDelayMs: 60_000, continueDelayMs: 10_000, continueCheckMs: 5_000, idleDedupeMs: 120_000,
   // goneCheckMs: a held message's holder is asked T3 whether it still exists at most this often (each poll costs a call).
-  queuedStartMs: 120_000, turnBusyMaxMs: TURN_BUSY_MAX_MS, goneCheckMs: 60_000, runningCheckMs: 5_000,
+  queuedStartMs: 120_000, turnBusyMaxMs: TURN_BUSY_MAX_MS, stoppedGraceMs: STOPPED_GRACE_MS, goneCheckMs: 60_000, runningCheckMs: 5_000,
   // Reminder (operator 2026-11-17, critical: mail not picked up is lost mail): every remindEveryMs the messages still
   // pending after remindAfterMs ring their recipient again, at most remindMax times each (then one operator notice);
   // older than remindMaxAgeMs: one summary notice, no ring days later.
@@ -557,15 +562,21 @@ export class Waker {
   }
 
   /**
-   * The discussion of `record` (discussionOpen) holds a steer/assist now. A closed record with `discussion` and an open one
-   * in the operator's dialog (`waiting_operator`) hold. An open record with `discussion` holds while T3 runs the thread,
-   * else only within `turnBusyMaxMs` of its last write (turnFresh: a turn the operator interrupted and goes on with).
-   * An older open record T3 does not run is stale (Stop lost, a session that no longer loads the workflow hooks) and
-   * holds nothing: it held the mail of the maintainer's thread for ever and the report expired `no reply` (2026-11-19).
+   * The discussion of `record` (discussionOpen) holds a steer/assist now. A closed record with `discussion` holds. An open
+   * one (`discussion`, or the operator's dialog `waiting_operator`) holds while T3 runs the thread. T3 does not run it: the
+   * run ended without its Stop (stopped by the operator, T3 restarted), so it holds only `stoppedGraceMs` from the first
+   * time this is seen; the flag of a dialog the operator stopped held the mail for ever (2026-12-31). A `discussion` past
+   * its deadline (turnFresh) holds nothing then (2026-11-19). Unknown T3 state: a dialog holds, a discussion until its deadline.
    */
   discussionHolds(record, t3, now = this.now()) {
-    if (!record || record.state !== 'open' || record.waiting_operator) return true;
-    return turnFresh(record, now, this.opts.turnBusyMaxMs) || !!(t3 && t3.known && t3.running);
+    if (!record || record.state !== 'open') return true;
+    const seen = (this.stoppedSeen ||= {});
+    const known = !!(t3 && t3.known);
+    if (known && t3.running) { delete seen[record.thread]; return true; }
+    if (!record.waiting_operator && !turnFresh(record, now, this.opts.turnBusyMaxMs)) return false;
+    if (!known) return true;
+    if (seen[record.thread]?.turn !== record.opened_at) seen[record.thread] = { turn: record.opened_at, at: now };
+    return now - seen[record.thread].at < this.opts.stoppedGraceMs;
   }
 
   /**

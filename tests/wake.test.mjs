@@ -1487,8 +1487,7 @@ test('a workflow thread T3 runs gets no ring behind the run (closed record too);
 });
 
 // keep: core
-// 2026-12-08 an alarm, 2026-12-31 a continuation lost: T3 took the ring and the provider refused its run (a lost conversation,
-// a usage limit, a session that cannot restart while the thread's background work runs).
+// 2026-12-08 an alarm, 2026-12-31 a continuation lost: T3 took the ring and the provider refused its run (e.g. a usage limit).
 test('a ring whose run the provider refused is rung again until the thread starts; mail meanwhile waits for that turn; never started: one notice', async (t) => {
   const adapter = t3Adapter();
   const { client, waker, clock } = await setup(t, { adapter });
@@ -1497,27 +1496,28 @@ test('a ring whose run the provider refused is rung again until the thread start
   const mail = async (text) => { await client.send({ project: 'p', topic: 't', level: 'assist', text, thread_id: `thr-${text}` }); await waker.pollOnce(500); };
   state('completed');
   await mail('one');
-  assert.equal(adapter.calls.length, 1);
   state('failed');
   await mail('two');
   assert.equal(adapter.calls.length, 1, 'no second ring into the same refusal');
-  assert.equal(await after(6_000), 2);
-  assert.equal(await after(6_000), 2, 'the next try comes later');
-  assert.equal(await after(60_000), 3);
+  assert.deepEqual([await after(6_000), await after(6_000), await after(60_000)], [2, 2, 3], 'each next try comes later');
   assert.equal(new Waker({ client, adapter, stateFile: waker.state.file }).state.unstarted['thr-1'].n, 2, 'survives a restart');
-  // The thread started, picked both messages and ended: nothing more rings.
+  // The thread runs again: known a minute after the ring, not after its next step (a blocker waited 29 min, 2027-01-01).
   state('running', 'run-1');
-  assert.equal(await after(5 * 60_000), 3);
+  assert.deepEqual([await after(60_000), waker.state.unstarted], [3, {}]);
+  await client.receive({ project: 'p', topic: 't' });
+  // T3 does not say: the mail held behind the ring is rung all the same, and T3 is asked ever more rarely.
+  for (const s of ['completed', 'failed']) { state(s); await waker.releaseHeld(); await mail(s); }
+  let asked = 0;
+  adapter.status = async () => { asked += 1; throw new Error('timeout'); };
+  for (let i = 0; i < 60; i += 1) { await after(60_000); await waker.releaseHeld(); }
+  assert.deepEqual([asked < 7, adapter.calls.length], [true, 5]);
   await client.receive({ project: 'p', topic: 't' });
   state('completed');
-  await waker.releaseHeld();
-  assert.equal(await after(60 * 60_000), 3);
-  assert.deepEqual([waker.state.unstarted, waker.state.held], [{}, {}]);
+  assert.deepEqual([await after(60 * 60_000), waker.state.unstarted, waker.state.held], [5, {}, {}]);
   // Refused for good: rung for refusedMaxMs, then the operator is told once and it stops.
   await mail('three');
   state('failed');
   for (let i = 0; i < 120; i += 1) await after(30 * 60_000);
-  const rung = adapter.calls.length;
-  assert.equal(await after(30 * 60_000), rung);
+  assert.equal(adapter.calls.length, await after(30 * 60_000));
   assert.equal((await client.notices()).notices.filter((n) => n.kind === 'turn-stalled').length, 1);
 });

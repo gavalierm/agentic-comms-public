@@ -158,7 +158,7 @@ async function main(argv) {
   if (bin === 'node' && rest.includes('--test') && !rest.some((a) => a.startsWith('--test-concurrency'))) {
     rest.splice(rest.indexOf('--test') + 1, 0, `--test-concurrency=${testConcurrency(env)}`);
   }
-  const child = spawn(bin === 'node' ? process.execPath : bin, rest, { stdio: 'inherit', env, shell: process.platform === 'win32' && bin !== 'node' });
+  const child = spawn(bin === 'node' ? process.execPath : bin, rest, { windowsHide: true, stdio: 'inherit', env, shell: process.platform === 'win32' && bin !== 'node' });
   // The slot record names the process of the run (see holderOf): one small write per full run, by the holder only.
   // Written beside the file and renamed over it: a rewrite in place is empty for a moment, and a waiting run that
   // read it then would take the slot as free.

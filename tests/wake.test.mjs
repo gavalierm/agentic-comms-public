@@ -120,11 +120,12 @@ test('blocker rings the topic holder with the fixed template, never the body', a
   const linked = { project: 'p', topic: 't', from_project: 'q', from_topic: 'u', thread_id: 'mcp:launch:a1', from_machine: 'M1' };
   assert.equal(sentText(linked, 'm1', 'linux'), 'you have mail from q/u in topic p/t\n[q/u](t3-thread://v1/mcp:launch:a1)');
   assert.equal(sentText(linked, 'm1', 'win32'), 'you have mail from q/u in topic p/t [q/u](t3-thread://v1/mcp:launch:a1)');
-  for (const ev of [{ ...linked, from_machine: 'm2' }, { ...linked, from_machine: null }, { ...linked, thread_id: 'a b)' }, { ...linked, thread_id: null }]) assert.equal(sentText(ev, 'm1', 'linux'), wakeText(ev));
+  for (const ev of [{ ...linked, from_machine: null }, { ...linked, thread_id: 'a b)' }, { ...linked, thread_id: null }]) assert.equal(sentText(ev, 'm1', 'linux'), wakeText(ev));
   assert.equal(sentText(linked, undefined, 'linux'), wakeText(linked));
   // a reply carries no from_machine: the machine of the sender's thread decides, also against from_machine
   assert.match(sentText({ ...linked, from_machine: null, thread_machine: 'm1' }, 'm1', 'linux'), /\n\[q\/u\]\(t3-thread:\/\/v1\/mcp:launch:a1\)$/);
-  assert.equal(sentText({ ...linked, thread_machine: 'm2' }, 'm1', 'linux'), wakeText(linked));
+  // operator 2027-01-01: a sender on another machine has no link, the bell names its machine
+  for (const ev of [{ ...linked, from_machine: 'M2' }, { ...linked, thread_machine: 'm2' }]) assert.equal(sentText(ev, 'm1', 'linux'), 'you have mail from m2:q/u in topic p/t');
   // Cursor persisted; no replay on the next poll.
   assert.equal(await waker.pollOnce(0), 0);
   assert.equal(JSON.parse(fs.readFileSync(waker.state.file, 'utf8')).cursor, 1);
@@ -1502,18 +1503,23 @@ test('a ring whose run the provider refused is rung again until the thread start
   assert.deepEqual([await after(6_000), await after(6_000), await after(60_000)], [2, 2, 3], 'each next try comes later');
   assert.equal(new Waker({ client, adapter, stateFile: waker.state.file }).state.unstarted['thr-1'].n, 2, 'survives a restart');
   // The thread runs again: known a minute after the ring, not after its next step (a blocker waited 29 min, 2027-01-01).
+  // Running is not yet started: a run that fails in its long start is rung again (report-bcc1174a), and no mail waits for it.
   state('running', 'run-1');
-  assert.deepEqual([await after(60_000), waker.state.unstarted], [3, {}]);
+  assert.equal(await after(60_000), 3);
+  state('failed');
+  assert.deepEqual([await after(60_000), await after(6 * 60_000)], [3, 4], 'looked at again after startedMs');
+  state('running', 'run-2');
+  assert.deepEqual([await after(60_000), await after(6 * 60_000), waker.state.unstarted], [4, 4, {}]);
   await client.receive({ project: 'p', topic: 't' });
   // T3 does not say: the mail held behind the ring is rung all the same, and T3 is asked ever more rarely.
   for (const s of ['completed', 'failed']) { state(s); await waker.releaseHeld(); await mail(s); }
   let asked = 0;
   adapter.status = async () => { asked += 1; throw new Error('timeout'); };
   for (let i = 0; i < 60; i += 1) { await after(60_000); await waker.releaseHeld(); }
-  assert.deepEqual([asked < 7, adapter.calls.length], [true, 5]);
+  assert.deepEqual([asked < 7, adapter.calls.length], [true, 6]);
   await client.receive({ project: 'p', topic: 't' });
   state('completed');
-  assert.deepEqual([await after(60 * 60_000), waker.state.unstarted, waker.state.held], [5, {}, {}]);
+  assert.deepEqual([await after(60 * 60_000), waker.state.unstarted, waker.state.held], [6, {}, {}]);
   // Refused for good: rung for refusedMaxMs, then the operator is told once and it stops.
   await mail('three');
   state('failed');

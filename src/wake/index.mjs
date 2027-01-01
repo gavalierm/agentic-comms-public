@@ -104,6 +104,10 @@ export const DEFAULTS = {
   // last one repeats) and rung again while its last run failed, for refusedMaxMs; then one operator notice. Cause
   // (2026-12-31): one retry after 6 s fell into the same refusal, and the continuation counted as rung.
   refusedRetryMs: [6_000, 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000], refusedMaxMs: 48 * 60 * 60_000,
+  // T3 says "running" also while the provider only starts, and such a run can still fail ("Claude timed out while starting
+  // up", report-bcc1174a: the run was seen running after 6 s, so nothing rang again). A run seen running is looked at once
+  // more this long after the ring; it holds no mail meanwhile.
+  startedMs: 6 * 60_000,   // T3 gives the start 5 minutes
   // A continuation or timer due longer ago gets one notice and no ring: a machine whose wake did not ring for weeks would
   // start every old thread at once when it rings again (report-d9881d5c). Longer than a machine off over a long weekend.
   continueMaxAgeMs: 7 * 24 * 60 * 60_000,
@@ -157,6 +161,8 @@ export function wakeText(ev) {
   return from ? WAKE_TEMPLATE.replace(/ in topic$/, ` from ${from} in topic`) + ` ${topicLabel(ev)}` : `${WAKE_TEMPLATE} ${topicLabel(ev)}`;
 }
 
+const senderMachine = (ev) => normalizeMachine(ev.thread_machine || ev.from_machine);
+
 /** Thread ids a T3 link carries as they are (uuid, `mcp:launch:<uuid>`, `thread:subagent:<id>`); no percent sign (cmd.exe). */
 const LINK_THREAD_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
 
@@ -169,15 +175,22 @@ const LINK_THREAD_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
  */
 export function senderLink(ev, machine) {
   const id = ev.thread_id == null ? '' : String(ev.thread_id);
-  const from = ev.thread_machine || ev.from_machine;
-  if (!LINK_THREAD_RE.test(id) || !machine || !from || normalizeMachine(from) !== normalizeMachine(machine)) return '';
+  if (!LINK_THREAD_RE.test(id) || !machine || senderMachine(ev) !== normalizeMachine(machine)) return '';
   return `[${fromLabel(ev)}](t3-thread://v1/${id})`;
 }
 
-/** Text sent to the thread: the bell, then its sender link on a line of its own (cmd.exe carries no line break: a space). */
+/**
+ * Text sent to the thread: the bell, then its sender link on a line of its own (cmd.exe carries no line break: a space).
+ * A sender on another machine has no link, so the bell names the machine first: `<machine>:<from>` (operator 2027-01-01: a bell
+ * from another machine said neither where it came from nor why the link is missing).
+ */
 export function sentText(ev, machine, platform = process.platform) {
   const link = senderLink(ev, machine);
-  return link ? `${ringText(ev)}${platform === 'win32' ? ' ' : '\n'}${link}` : ringText(ev);
+  if (link) return `${ringText(ev)}${platform === 'win32' ? ' ' : '\n'}${link}`;
+  const other = senderMachine(ev);
+  const from = fromLabel(ev);
+  if (!from || !machine || !other || other === normalizeMachine(machine)) return ringText(ev);
+  return ringText(ev).replace(` from ${from} in topic `, ` from ${other}:${from} in topic `);
 }
 
 /**
@@ -388,7 +401,7 @@ export class Waker {
     // The provider refused the last ring moments ago: another one now is refused the same way. recheckRings rings the thread
     // again and the turn that starts sees this mail too.
     if (th.known && this.state.unstarted[holder]) delete this.state.unstarted[holder].miss;
-    if (th.known && !th.failed && now - this.state.unstarted[holder]?.at >= this.opts.refusedRetryMs[0]) delete this.state.unstarted[holder];
+    if (th.known && !th.failed && now - this.state.unstarted[holder]?.at >= this.opts.refusedRetryMs[0]) this.ringSeen(holder, th.running, now);
     if (th.known && this.justRefused(holder, now, th.failed)) {
       this.hold(ev, now, 'queued');
       return skip('refused');
@@ -530,6 +543,14 @@ export class Waker {
     return result;
   }
 
+  /** The thread of an unconfirmed ring did not fail: it started, or it runs and may still be starting (startedMs). */
+  ringSeen(thread, running, now) {
+    const r = this.state.unstarted[thread];
+    if (running && now - r.at < this.opts.startedMs) r.runs = r.at;
+    else delete this.state.unstarted[thread];
+    this.state.save();
+  }
+
   /**
    * The provider refused the thread's ring less than a minute ago. `failed` = its state in T3 now, which decides; without it
    * the refusals recheckRings counted. The count alone held a blocker 29 min for a thread that ran again (2027-01-01).
@@ -552,6 +573,7 @@ export class Waker {
       if (signal && signal.aborted) break;
       const now = this.now();
       const step = steps[Math.min(r.n, steps.length - 1)];
+      if (r.runs === r.at && now - r.at < this.opts.startedMs) continue;
       if (r.miss && now - r.tried < steps[Math.min(r.miss, steps.length - 1)]) continue;
       if (now - r.at < (r.seen === r.at ? step : Math.min(step, steps[1]))) continue;
       const st = await this.t3State(thread);
@@ -559,7 +581,7 @@ export class Waker {
       // T3 does not answer: no ring, and the next look comes later each time (a status call may block this loop for 20 s).
       if (!st.known) { r.miss = (r.miss || 0) + 1; r.tried = now; this.state.save(); continue; }
       delete r.miss;
-      if (!st.failed) { delete this.state.unstarted[thread]; this.state.save(); continue; }
+      if (!st.failed) { this.ringSeen(thread, st.running, now); continue; }
       if (now - r.at < step) { r.seen = r.at; this.state.save(); continue; }
       if (now - r.since > this.opts.refusedMaxMs) {
         const made = await this.notice({ kind: 'turn-stalled', title: `Vlákno sa nedá zobudiť: ${thread}`, thread,
@@ -704,7 +726,7 @@ export class Waker {
         // An unconfirmed ring: this mail waits for its turn, unless T3 does not say (a lost bell is worse) or a turn of the
         // thread has ended since; handle asks T3 again.
         const ring = this.state.unstarted[h];
-        if (ring && !ring.miss && !(rec && Date.parse(rec.closed_at) > ring.at)) continue;
+        if (ring && !ring.miss && ring.runs !== ring.at && !(rec && Date.parse(rec.closed_at) > ring.at)) continue;
         this.state.pruneQueued(turns, this.now(), this.opts.queuedStartMs);
         if (this.state.queued[h]) {
           // As handle: an open record T3 does not run (interrupted, Stop lost) or another T3 run means the queued ring

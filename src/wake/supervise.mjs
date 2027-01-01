@@ -30,7 +30,7 @@ export function supervise(bin, argv, { env = process.env, log = (m) => process.s
     process.on('SIGINT', onInt);
     process.on('SIGTERM', onTerm);
     const start = () => {
-      child = spawn(process.execPath, [bin, ...argv], { stdio: 'inherit', env: { ...env, [CHILD_ENV]: '1' } });
+      child = spawn(process.execPath, [bin, ...argv], { windowsHide: true, stdio: 'inherit', env: { ...env, [CHILD_ENV]: '1' } });
       child.on('exit', (code, sig) => {
         if (!stopping && code === RESTART_EXIT) {
           log('samoreštart: spúšťam budenie znova (nová revízia alebo wake.json)');

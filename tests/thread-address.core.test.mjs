@@ -8,8 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeInstance, startInstance, api, cleanup, runCli } from './helpers.mjs';
 
-const MT = 'thread-maintainer';
-const R = 'thread-remote';
+const [MT, R] = ['thread-maintainer', 'thread-remote'];
 
 test('to_thread: only the maintainer thread sends it; rung on the thread\'s machine; unknown thread 404; the answer reaches the maintainer', async () => {
   const inst = makeInstance('thr');
@@ -33,17 +32,13 @@ test('to_thread: only the maintainer thread sends it; rung on the thread\'s mach
     await assert.rejects(a.send({ to_thread: R, project: 'p', topic: 't', level: 'assist', text: 'x', thread_id: MT, thread_machine: 'myserver' }), (e) => e.status === 400);
     assert.equal(messages(), before, 'refused sends store nothing');
     const r = await a.send({ to_thread: R, level: 'assist', text: 'ping from the maintainer', thread_id: MT, thread_machine: 'myserver' });
-    assert.equal(r.status, 'pending');
-    assert.equal(r.to_thread, R);
+    assert.deepEqual([r.status, r.to_thread], ['pending', R]);
     // The CLI takes --to-thread (2026-11-18: the option was missing from the client's list, refused as unknown).
     const cli = await runCli(['send', '--data-dir', inst.dir, '--key', inst.key, '--no-start', '--thread', MT, '--machine', 'myserver', '--to-thread', R, '--level', 'assist', '--text', 'cli ping']);
-    assert.equal(cli.code, 0, cli.err || cli.out);
-    assert.equal(cli.json.to_thread, R);
+    assert.deepEqual([cli.code, cli.json?.to_thread], [0, R], cli.err || cli.out);
     const ev = (await a.events(0)).find((e) => e.message_id === r.id);
-    assert.equal(ev.holder, R);
-    assert.equal(ev.holder_machine, 'doma-pc');
-    const got = await a.receive({ thread: R });
-    assert.ok(got.some((m) => m.id === r.id && /ping from the maintainer/.test(m.text)));
+    assert.deepEqual([ev.holder, ev.holder_machine], [R, 'doma-pc']);
+    assert.ok((await a.receive({ thread: R })).some((m) => m.id === r.id && /ping from the maintainer/.test(m.text)));
     await a.resolve({ id: r.id, state: 'hotovo', text: 'pong', thread: R, thread_id: R });
     const back = await a.receive({ thread: MT });
     assert.ok(back.some((m) => m.reply_to === r.id && /pong/.test(m.text)), JSON.stringify(back.map((m) => [m.id, m.reply_to])));
@@ -57,8 +52,7 @@ test('to_thread: only the maintainer thread sends it; rung on the thread\'s mach
     assert.equal((await a.events(0)).find((e) => e.message_id === s1.id).stamped, true);
     assert.ok((await a.count({ thread: R })).items.some((it) => it.id === s1.id && it.stamp?.maintainer === true));
     assert.equal((await a.obligations({ thread: R })).inbox.ids.find((it) => it.id === s1.id).stamp.maintainer, true, 'the mail line of the flow reads the inbox');
-    const got1 = (await a.receive({ thread: R })).find((m) => m.id === s1.id);
-    assert.deepEqual(got1.stamp, { ...stamp, maintainer: true });
+    assert.deepEqual((await a.receive({ thread: R })).find((m) => m.id === s1.id).stamp, { ...stamp, maintainer: true });
     assert.equal((await a.receive({ thread: MT })).find((m) => m.id === s2.id).stamp.maintainer, false, 'another thread stamps as no maintainer');
     // A stamped reply, and the CLI's --stamp.
     await a.resolve({ id: s1.id, state: 'hotovo', text: 'hotovo', thread: R, thread_id: R, stamp });
